@@ -1,0 +1,535 @@
+# Script propio (Claude): genera jupyter/01_funciones.ipynb (cuaderno explicativo de las funciones del modelo).
+import sys
+sys.path.insert(0, sys.argv[1] + '/scripts')
+from nb_util import NB, CABECERA
+
+nb = NB()
+nb.md(r'''
+# 01 · Funciones del modelo
+
+Este cuaderno recorre los módulos de `py/`. Para cada función presenta la matemática que implementa y un ejemplo
+corto, con datos de juguete o con las tablas del usuario. La simulación completa y el análisis están en
+`02_resultados`.
+
+**Insumos.** El modelo lee solo dos Excel:
+
+- `data/insumos_usuario.xlsx`: datos del usuario, una hoja por tabla con las columnas exactas, más la población
+  agregada, la mortalidad y la proyección WPP.
+- `data/normativa/limites_parametros.xlsx`: restricciones normativas y parámetros.
+
+Para replicar con otros datos basta modificar esos dos archivos.
+
+| Módulo | Contenido |
+|---|---|
+| `normativa.py` | Lectura del Excel; trimestre de trayectoria $q$; bandas del Anexo 1; $w^\star(q)$; coberturas; corredor; LED |
+| `datos.py` | Tablas del usuario → insumos: factores, retornos MF, composición por fondo, duración RFE, derivados, estado inicial |
+| `bonos.py` | Escalera de bonos RFG/RFC por curva y vencimiento, motor de emisiones, precio por DV01 y revalorización exacta |
+| `demografia.py` | Mortalidad, pensión, ingresos, cotizaciones, CRP y pagos RP (clase `Poblacion`) |
+| `copulas.py` | Cópula t: ajuste, simulación y muestreo condicional |
+| `retornos.py` | Retornos de las clases agregadas, tasas por rol y nodo, índice RFL, swaps, NDF y cambio de fondo (clase `Mercado`) |
+| `rebalanceo.py` | FFGG al objetivo, FFGG con costo dentro de bandas, MF hacia el benchmark FFGG de sus afiliados |
+| `portafolios.py` | Programa lineal de la RFL sobre la escalera, con stock, corredor y costo |
+| `motor.py` | Orquestación mensual de los regímenes, reportafoleo anual y garantías |
+
+Todas las funciones son propias (escritas por Claude). Usan solo librerías externas: `numpy`, `pandas`,
+`scipy`, `cvxpy`, `highspy`, `pyarrow` y `matplotlib`.
+''')
+nb.co(CABECERA + '''
+import retornos as rt
+import rebalanceo as rb
+import demografia as dm
+import bonos as bo
+fx, ind, fl, cf = usuario('fx'), usuario('indices'), usuario('flujos'), usuario('cambio_fondo')
+act, stk, stt, des = usuario('activos'), usuario('stock'), usuario('stock_tramo'), usuario('desarrollo')
+swp, ndf = usuario('swap'), usuario('ndf')
+''')
+
+# ------------------------------------------------------------------ normativa
+nb.md(r'''
+## 1. `normativa.py`
+
+**`leer(ruta)`** devuelve las hojas del Excel `limites_parametros.xlsx` y la serie `par` (parámetro → valor). Las
+proporciones vienen como fracción.
+
+**`q_cohorte(b, m)`** asigna el FFGG por ventana quinquenal de nacimiento $b_0=1987+5\lfloor(b-1987)/5\rfloor$ y
+devuelve el trimestre de trayectoria $m$ meses después de la conversión:
+$$q_b(m)=\mathrm{clip}\big(1+\lfloor m/3\rfloor-4(b_0-1987),\,0,\,161\big).$$
+**`etapa_de_q(q)`** da la etapa: E1 si $q=0$, $2+\lfloor (q-1)/20\rfloor$ si $1\le q\le160$, y E10 si $q=161$.
+''')
+nb.co('''
+b = np.array([1960, 1975, 1987, 1992, 2000])
+pd.DataFrame({m_: nm.q_cohorte(b, m_) for m_ in [0, 12, 60, 120]}, index=b).rename_axis('nacimiento / meses').assign(
+    etapa_hoy=lambda df_: ['E' + str(e) for e in nm.etapa_de_q(df_[0])])
+''')
+nb.md(r'''
+**`bandas_q(bandas)`** interpola linealmente las bandas del Anexo 1 entre los inicios de etapa
+$q_e\in\{0,1,21,\dots,161\}$:
+$$\underline b_k(q)=\underline b_k(q_e)+\frac{q-q_e}{q_{e+1}-q_e}\big(\underline b_k(q_{e+1})-\underline b_k(q_e)\big).$$
+**`topes_q`** hace lo mismo con los topes 1.A (crecimiento) y 1.E (alternativos).
+
+**`pesos_estrategicos`** define $w^\star(q)$ como la proyección del punto medio normalizado:
+$$w^\star(q)=\arg\min_w\Big\lVert w-\tfrac{m(q)}{\mathbf 1^\top m(q)}\Big\rVert^2\quad\text{s.a.}\quad
+\underline b(q)\le w\le\bar b(q),\ \mathbf 1^\top w=1,\ \textstyle\sum_{k\in\mathcal C}w_k\le T^{A}(q),\ w_{AA}\le T^{E}(q).$$
+''')
+nb.co('''
+bq = nm.bandas_q(N['bandas_estrategicas'])
+W_q = N['bandas_q'].pivot(index='q', columns='categoria', values='w')[nm.CATEGORIAS]
+fig, ax = plt.subplots(figsize=(12, 3.6))
+for i, c in enumerate(['RVN', 'RFG', 'RVEDEV', 'RFEIG']):
+    g = bq.query('categoria == @c')
+    ax.fill_between(g['q'], g['min'] * 100, g['max'] * 100, color=gr.SERIES[i], alpha=0.15, lw=0)
+    ax.plot(W_q.index, W_q[c] * 100, color=gr.SERIES[i], label=f'{c}: banda y w*(q)')
+ax.set(title='Bandas del Anexo 1 interpoladas y asignación estratégica w*(q)', xlabel='q', ylabel='% del fondo', xlim=(0, 161))
+ax.legend(ncol=4)
+gr.guardar(fig, f'{R}/outputs/figuras/f01_bandas_wq.png')
+(W_q.loc[[0, 1, 41, 81, 121, 161]] * 100).round(1)
+''')
+nb.md(r'''
+**Coberturas.**
+
+- **`cobertura_benchmark_matriz(cb, fechas)`** devuelve $H_{m,q,k}$, la proporción cubierta del índice de
+  referencia por mes, $q$ y categoría (Res. 1.483): rampa HY/EME en $q$ 47–50 y RV transitoria hasta marzo de 2028.
+- **`cobertura_minima_matriz`** devuelve $L_{m,q}$, la cobertura mínima de deuda extranjera de la letra D, con el
+  tramo transitorio.
+- La cobertura efectiva de la deuda extranjera es $\max(H,L)$.
+
+**Otros límites por $q$.**
+
+- **`corredor_q`** da el corredor $[D^{min},D^{max}]$ de E6–E10.
+- **`led_q`** da el LED por $q$ (3% en las etapas 1 a 5 y 2,5% en las 6 a 10) y **`led_mf`** el de los MF (3% A y B,
+  2,5% C, 2% D y E). $\text{LED}=\text{EME}/V$; la EME excluye las coberturas cambiarias exigidas, así que solo cuentan
+  los swaps.
+- **`tasas_cotizacion`** da CCI, CRP y Seguro Social por fecha (Ley 21.735).
+''')
+nb.co('''
+f_ = pd.date_range('2027-04-30', '2030-12-31', freq='ME')
+H = nm.cobertura_benchmark_matriz(N['cobertura_benchmark'], f_)
+L = nm.cobertura_minima_matriz(N['cobertura_minima'], f_)
+qs = [0, 41, 47, 50, 81, 121, 161]
+pd.concat({str(d.date()): pd.DataFrame(np.c_[H[f_.get_loc(d)][qs][:, [nm.CATEGORIAS.index(c) for c in nm.RVE + nm.RFE]], L[f_.get_loc(d)][qs]],
+                                       index=pd.Index(qs, name='q'), columns=nm.RVE + nm.RFE + ['min letra D'])
+           for d in pd.to_datetime(['2027-04-30', '2028-04-30'])}, axis=1).round(2)
+''')
+
+# ------------------------------------------------------------------ datos
+nb.md(r'''
+## 2. `datos.py`
+
+Transforma las tablas del usuario, con sus columnas exactas, en insumos del modelo. `activos` trae la RFG y la RFC por
+nemotécnico (con `duracion` e `id_curva`) y las demás clases en una fila por fondo con `nemotecnico` = categoría.
+
+| Función | Salida |
+|---|---|
+| `fx_mensual(fx)` | CLP por unidad a fin de mes, por moneda (+ CLP = 1) |
+| `a_clp(df, cols, fxm)` | Columnas en US\$ Mill. a CLP: $x\cdot10^6\cdot\text{USD}_t$ con el dólar de fin de mes de la fecha |
+| `niveles_curvas(cur, curvas, nodos)` | Tasa (%) de cada curva en cada nodo DV01 a fin de mes, interpolada linealmente en el plazo |
+| `factores(ind, niveles, fxm)` | RVN e IIF (`valor_pesos`), RVEDEV, RVEEME, RFEIG, RFEHY, RFEEME y AA (`valor`, US\$); $\Delta y$ en pb por curva y nodo; `fx`, `uf` |
+| `retornos_mf(fl)` | $r_{f,t}=(P_{f,t}-P_{f,t-1}-F_{f,t})/P_{f,t-1}$ |
+| `composicion_mf(act)` | $w_{f,k}$ desde `activos` por `fondo` |
+| `duracion_rfe(act, ind, t0)` | Duración física (activos) y del índice (indices) de RFEIG, RFEHY y RFEEME |
+| `cfi_t0(act, nemo, mapa, roles, cortes)` | Posición CFI fuera de la escalera: valor por multifondo, duración, rol de su curva, nodo DV01 y si reajusta por UF |
+| `derivados_t0(swap, ndf, cortes, fxm)` | Swaps (nominales en millones de la moneda, `tc` = US\$ por unidad, `mtm` en US\$ Mill.): DV01 del libro $-\text{sentido}\cdot\text{dv01}\cdot\text{nominales}\cdot\text{tc}$ en US\$ Mill./pb, en CLP y en la moneda, y el nodo DV01 de su duración $|\text{dv01}|\cdot10^4$. NDF (US\$ Mill.): cobertura $-\text{sentido}\cdot\text{nominales}$ en US\$ y en CLP |
+| `estado_inicial(pob, cohortes, uf0)` | Conteos, saldos por cohorte × sexo × fondo, mes de nacimiento y perfiles $\delta_x$, $\bar y_x$ |
+''')
+nb.co('''
+fxm = dt.fx_mensual(fx)
+act = dt.a_clp(act, ['aum'], fxm)
+fl = dt.a_clp(fl, ['flujo', 'patrimonio'], fxm)
+ROLES = bo.ROLES + ['swap_clp', 'swap_usd']
+mapa = N['curvas_mapa']
+CURV = list(mapa.query('simula == 1').set_index('rol').loc[ROLES, 'id_curva'])
+NOD = N['nodos_dv01']['plazo'].to_numpy(float)
+CORTES = N['nodos_dv01']['hasta'].to_numpy(float)[:-1]
+cur = usuario('curvas')
+niv = dt.niveles_curvas(cur, CURV, NOD)
+F_hist = dt.factores(ind, niv, fxm).loc[par['ventana_desde']:]
+t0 = pd.Timestamp(par['fecha_t0'])
+usd0 = fxm.loc[t0, 'USD']
+W_mf = dt.composicion_mf(act)
+D_rfe_fis, D_rfe_ind = dt.duracion_rfe(act, ind, t0)
+display(F_hist.iloc[-3:][['RVN', 'RVEDEV', 'RFEIG', 'gob_clp|5', 'gob_uf|10', 'corp_uf|8', 'swap_camara_clp|5', 'swap_sofr_usd|5', 'fx', 'uf']].round(4))
+swc, ndc = dt.derivados_t0(swp, ndf, CORTES, fxm)
+display(swc.groupby(['moneda', 'nodo'])[['dv01_usdm', 'nominales', 'mtm']].sum().round(1)
+        .rename(columns={'dv01_usdm': 'DV01 (US$ Mill./pb)', 'nominales': 'nominales (Mill. de la moneda)', 'mtm': 'MtM (US$ Mill.)'}))
+display(pd.DataFrame({'duración física': D_rfe_fis, 'duración índice': D_rfe_ind}, index=nm.RFE).round(2))
+(W_mf * 100).round(1)
+''')
+
+# ------------------------------------------------------------------ bonos
+nb.md(r'''
+## 3. `bonos.py`: escalera de bonos, emisiones y precio
+
+**Clasificación (`clasificar`).** Cada nemotécnico de `stock` toma la categoría e `id_curva` de `activos`; si no
+está, las del prefijo más largo de `prefijos_nemo`. Su vencimiento es el último flujo de `desarrollo` (`vencimientos`). El rol de la curva sale de `curvas_mapa`. Hay tres roles: RFG UF,
+RFG pesos y RFC UF; los RFC en pesos usan la curva RFC UF.
+
+**Escalera (`escalera_t0`).** El peldaño $(r,k)$ reúne los bonos del rol $r$ que vencen en el año $Y_0+k-1$. Su
+nominal de mercado $N_{r,k}$ es el stock en circulación al $t_0$ (hoja `stock`, en nominal de cada bono): UF en los
+roles UF y pesos en el rol en pesos; un RFC con nominal en pesos se pasa a UF con la UF del $t_0$. Su cronograma por unidad de nominal es $f_{r,k,j}=\sum_iN_if_{i,j}/N_{r,k}$, mensual desde enero de $Y_0$,
+con $f_{i,j}$ = (cupón + amortización)/100 de la tabla de desarrollo. La tenencia de cada fondo es
+$h=\text{aum}/(P\,u)$.
+
+**Precio exacto (`precio`, `revalorizar`).** La tasa del peldaño es su curva interpolada linealmente entre los nodos
+$\{2,5,8,10\}$ en su duración, $y=y_r(D)$:
+$$P=\sum_jf_j(1+y)^{-\tau_j},\quad D=\frac{1}{P}\sum_j\tau_jf_j(1+y)^{-\tau_j-1},\quad
+C=\frac1P\sum_j\tau_j(\tau_j+1)f_j(1+y)^{-\tau_j-2},$$
+con dos pasadas para fijar $y$ en la duración.
+
+**Mes (`Escalera.mes`).** El DV01 se asigna al nodo $n(D)$: 2 años si $D<2$, 5 si $D<5$, 8 si $D<8$ y 10 en el resto.
+$$P_t=P_{t-1}\big[(1+y)^{1/12}-D\,\delta+\tfrac12C\,\delta^2\big]-f_t,\qquad \delta=(\Delta y_{r,n(D)}+\rho)\cdot10^{-4}.$$
+Aquí $\rho=100[y_r(D_t)-y_r(D)]$ es el deslizamiento por la curva y $D_t=(D-1/12)P_{t-1}/(P_{t-1}-f_t)$ la duración
+del mes siguiente, que recoge el salto tras el pago. El flujo $f_t\,u_t$ por unidad de nominal va a la caja del fondo.
+
+**Diciembre (`Escalera.diciembre`).** La escalera baja un peldaño (`envejecer`), entran las emisiones (`emitir`) y se
+revaloriza exacto.
+
+**Motor de emisiones (`ar1_emision`, `emitidos`, `tramo_peldanio`, `perfiles_emision`).**
+
+- *Monto por tipo y tramo.* Para el tipo de activo $c$ (RFG, RFC) y el tramo $j$ de los índices (plazo al
+  vencimiento, hoja `tramos_indice`), el monto emitido es el aumento del stock total del tramo en el año, en UF:
+  $E_{c,j,s}=\max(\text{stock}_{c,j,s}-\text{stock}_{c,j,s-1},0)$, con el stock de `stock_tramo` (US\$ Mill.) llevado a
+  UF con el dólar y la UF de cada diciembre.
+- *AR(1).* $\ln E_{c,j,s}=a_{c,j}+b_{c,j}\ln E_{c,j,s-1}+\varepsilon_{c,j,s}$ en los años con monto positivo. En la
+  simulación, por trayectoria, el monto es una tendencia que crece a $g$ = `g_emision` con un desvío AR(1) del log:
+  $E_{c,j,Y}=E_{0,c,j}(1+g)^{t}e^{d_{c,j,t}}$, $d_t=b_{c,j}d_{t-1}+\varepsilon_t$, con el vector $\varepsilon$ de un mismo
+  año sorteado. $E_0$ es el promedio de los tres últimos años. Con el desvío estacionario, los residuos grandes del
+  tramo no se acumulan como en un paseo aleatorio. Expresar $E$ en UF agrega la
+  inflación.
+- *Composición.* Los bonos emitidos en el año $s$ son los aumentos del stock por nemotécnico entre diciembres
+  (`emitidos`). Dentro de cada tipo y tramo, el monto se reparte a prorrata de los bonos de un año sorteado $s$, en
+  el peldaño $k=\text{año}(\text{venc})-s$ y con su tabla corrida $Y-s$ años
+  ($j=(\text{año}-s-1)\,12+\text{mes}-1$ desde enero de $Y+1$). El tramo de cada peldaño es el de su plazo $k$
+  (`tramo_peldanio`). Si el año $s$ no emitió en un tipo y tramo, ese grupo toma la composición de toda la muestra.
+''')
+nb.co('''
+cls = bo.clasificar(stk['nemotecnico'].unique(), act, mapa, N['prefijos_nemo'], des)
+KM = int(par['madurez_max_anios'])
+nemo_cfi = par['nemo_cfi']
+N0, C0, Ca0, V0 = bo.escalera_t0(cls, des, stk, act.query('nemotecnico != @nemo_cfi'), fxm['UF'], t0, KM)
+anios_h = list(range(int(pd.to_datetime(stk['fecha']).dt.year.min()) + 1, t0.year))
+J = int(N['tramos_indice']['tramo'].max())
+tr_e = bo.tramo_peldanio(N['tramos_indice'], KM)
+emi_h = bo.emitidos(stk, cls, fxm['UF'], anios_h)
+ns_e, ps_e, pa_e = bo.perfiles_emision(emi_h, des, tr_e, anios_h, KM)
+tot_e, res_e, beta_e, E0_e = bo.ar1_emision(stt, fxm, anios_h, J)
+niv0 = niv.loc[t0].to_numpy().reshape(len(CURV), len(NOD))
+uf0 = fxm.loc[t0, 'UF']
+esc = bo.Escalera(N0, C0, Ca0, niv0[:3], uf0, NOD, CORTES, KM, 2, ns_e, ps_e, pa_e, res_e, E0_e, par['g_emision'], tr_e, beta_e[..., 1])
+print(cls.groupby(['categoria', 'rol']).size().rename('nemotécnicos').to_string())
+print('Bonos emitidos por año (aumentos del stock por nemotécnico):', emi_h.groupby('s').size().iloc[-5:].to_dict())
+display(pd.DataFrame({'b': beta_e[..., 1].ravel(), 'E0 (UF Mill.)': E0_e.ravel() / 1e6},
+                     index=pd.MultiIndex.from_product([['RFG', 'RFC'], range(1, J + 1)], names=['tipo', 'tramo'])).round(3))
+print('Duración del stock por categoría al t0 (RFG, RFC):', esc.duracion_mercado()[0].round(2))
+Lz = np.repeat(niv0[None, :3], 2, 0)
+mv0 = esc.mv().sum(1)
+caja = np.zeros(2)
+for mo_ in [11]:
+    caja += (esc.N * esc.mes(Lz, np.zeros((2, 3, 4)), np.full(2, uf0), mo_)[0]).sum(1)
+mv_pre = esc.mv().sum(1)
+esc.E[:] = 0.0
+esc.diciembre(Lz, np.full(2, uf0), np.random.default_rng(0), np.ones((2, len(N0))))
+print(f'Sin shocks: retorno de diciembre del stock {((mv_pre + caja) / mv0 - 1)[0] * 100:.3f}%; salto de la revalorización exacta '
+      f'{(esc.mv().sum(1) / mv_pre - 1)[0] * 1e4:.2f} pb')
+rol_s = np.repeat(np.arange(3), KM)
+fig, ax = plt.subplots(figsize=(12, 3.4))
+for r_ in range(3):
+    ax.bar(np.arange(1, KM + 1) + (r_ - 1) * 0.28, N0[rol_s == r_] * np.where(bo.ROLES[r_].endswith('uf'), uf0, 1.0) / usd0 / 1e6, width=0.28,
+           color=gr.SERIES[r_], label=bo.ROLES[r_])
+ax.set(title='Nominal de mercado por peldaño al t0 (US$ Mill.)', xlabel='años al vencimiento', xlim=(0, 32))
+ax.legend()
+gr.miles(ax)
+gr.guardar(fig, f'{R}/outputs/figuras/f01_escalera.png')
+''')
+
+# ------------------------------------------------------------------ demografia
+nb.md(r'''
+## 4. `demografia.py`
+
+**Mortalidad (`qx_proyectada`, `tablas`).**
+$$q_{x,Y}=q_{x,2020}\prod_{y=2021}^{Y}(1-AA_{x,y}).$$
+Se usan CB-H-2020 para hombres, y B-M-2020 o RV-M-2020 para mujeres no pensionadas o pensionadas.
+
+**Factor de renta (`renta_anticipada`).**
+$$\ddot a_x=\sum_{k\ge0}v^k\,{}_kp_x-\tfrac{11}{24},\qquad v=1/(1+i).$$
+
+**Ingresos (`ingresos`).** La media mensual de nuevos afiliados es $\mu_m=I\,\mathcal I_Y/\mathcal I_{2026}/12$, con
+$$\mathcal I_Y=\sum_{a=15}^{55}p(a)B_{Y-a}+M_Y,\qquad p(a)\propto\phi\big((a-\bar a)/\sigma_a\big),$$
+donde $B$ son los nacimientos y $M$ la migración neta (WPP 2024).
+
+**Pensión (`fraccion_pension`).** A la edad legal $L_s$, en el mes $\ell$ se pensiona la fracción
+$p_{c,s,\ell}/\sum_{k\ge\ell}p_{c,s,k}$ (mes de nacimiento observado). Sobre la edad legal rige el hazard
+$1-(1-h)^{1/12}$.
+
+**`Poblacion.paso`** avanza un mes:
+
+- muertes binomiales con un shock agregado anual $e^{\varepsilon}$, $\varepsilon\sim N(0,\sigma^2)$ acumulado;
+- pensiones;
+- ingresos $\sim NB(\theta,\theta/(\theta+\mu_m))$;
+- aportes $\phi\,n\,\delta_x\,\bar y_x\,UF_t(1+g)^{m/12}(10\%+\text{CCI}_t)$ más lagunas;
+- CRP, que se acumula a UF + $\rho$ y se paga en 240 meses.
+
+**`pago_rp`** da el pago de retiro programado $\lambda B/(12\ddot a_x)$, y **`calibrar_pagos`** obtiene $\lambda$ y
+$\pi^{RV}$ de los promedios observados.
+''')
+nb.co('''
+anios = list(range(2026, 2081))
+demo_t = dm.tablas(usuario('mortalidad'), anios, par['i_rp'])
+fig, axs = plt.subplots(1, 3, figsize=(15, 3.6))
+for s_, (lab, col) in enumerate([('hombres', gr.SERIES[0]), ('mujeres', gr.SERIES[1])]):
+    axs[0].semilogy(range(20, 101), demo_t['q_nj'][0, 20:101, s_], color=col, label=f'{lab} 2026')
+    axs[0].semilogy(range(20, 101), demo_t['q_nj'][-1, 20:101, s_], color=col, ls='--', label=f'{lab} 2080')
+    axs[1].plot(range(55, 101), demo_t['a_rp'][55:101, s_], color=col, label=lab)
+ed_ = np.arange(15, 56)
+p_ = np.exp(-0.5 * ((ed_ - par['edad_ingreso_media']) / par['edad_ingreso_sd']) ** 2)
+I_ = dm.indice_ingresos(usuario('wpp'), anios, ed_, p_ / p_.sum())
+axs[2].plot(anios, I_ / I_[2026], color=gr.SERIES[2])
+axs[0].set(title='q_x proyectada (no pensionados)', xlabel='edad')
+axs[1].set(title='Factor de renta RP ä_x (i = 3,5%)', xlabel='edad')
+axs[2].set(title='Índice de ingresos I_Y / I_2026')
+axs[0].legend(fontsize=7); axs[1].legend()
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/f01_demografia.png')
+p_mes = np.full((3, 2, 12), 1 / 12)
+print('Fracción que se pensiona en cada mes de 2026 (cohortes 1961, 1966 y 1955; hombres, mujeres):')
+pd.DataFrame([dm.fraccion_pension(2026, m_, np.array([1961, 1966, 1955]), p_mes, np.array([65, 60]), 0.2).ravel() for m_ in range(1, 13)],
+             index=range(1, 13), columns=[f'{b_}-{s_}' for b_ in [1961, 1966, 1955] for s_ in 'HM']).round(3).T
+''')
+
+# ------------------------------------------------------------------ copulas y retornos
+nb.md(r'''
+## 5. `copulas.py` y `retornos.py`
+
+**Cópula t (`ajustar_t`, `simular_t`, `condicional_t`).**
+
+- Las marginales son las empíricas, $\hat F_j$.
+- La correlación sale del tau de Kendall: $R_{ij}=\sin(\pi\hat\tau_{ij}/2)$, proyectada a definida positiva.
+- Los grados de libertad son $\hat\nu=\arg\max_\nu\sum_t\log c_t(\nu)$.
+- Simulación: $z\sim t_\nu(0,R)$, $u=t_\nu(z)$, $x=\hat F^{-1}(u)$.
+- Muestreo condicional de $z_1$ dado $z_2$:
+$$z_1\mid z_2\sim t_{\nu+p_2}\Big(\Sigma_{12}\Sigma_{22}^{-1}z_2,\ \tfrac{\nu+z_2^\top\Sigma_{22}^{-1}z_2}{\nu+p_2}\,\Sigma_{1|2}\Big).$$
+
+**`Mercado`** lleva los niveles de la curva de cada rol en los nodos, $y_{r,k,t}=y_{r,k,t-1}+\Delta y_{r,k,t}/100$,
+y traduce un mes de factores a retornos en CLP de las clases agregadas. La RFG y la RFC se valorizan en la escalera.
+
+- RVN, IIF: retorno del índice.
+- RVE: $R=r+(1-h)fx+r\,fx$; $h=0$ en la cartera física (los NDF se liquidan aparte) y $h$ del benchmark en la
+  referencia.
+- RFE: igual, con $r=r^{ind}-(D^{fis}-D^{ind})\Delta y^{USD}_{n(D^{fis})}\cdot10^{-4}$ en la cartera física y
+  $r=r^{ind}$ en la referencia.
+- AA: $R=r+(1-\text{cob}_{AA})(fx+r\,fx)$.
+- Índice RFL de duración $D$ (`rfl_indice`, referencia del TE): por rol,
+  $r=(1+y_r(D))^{1/12}-1-D\delta+\tfrac12D(D+1)\delta^2$ con $\delta=\Delta y_{r,n(D)}\cdot10^{-4}$, más la UF en los
+  roles UF; la RFG pondera UF y pesos por su participación en el stock.
+
+**Derivados** (P&L en CLP).
+
+- **NDF:** $\text{P\&L}=\text{sentido}\cdot r_{tc}\cdot\text{nominales}\cdot tc_{t-1}=-\text{cobertura}_{CLP}\cdot fx$.
+  Con nominal fijo en el mes, cartera física más NDF replica el índice cubierto en proporción $h$.
+- **Swaps:** $\text{P\&L}=\text{sentido}\cdot\text{dv01}\cdot\text{nominales}\cdot\Delta y\cdot tc=-\sum_k\text{DV01}_k\Delta y_k\cdot tc$,
+  con sentido $=-1$, $\Delta y_k$ en pb del nodo $k$ de la curva swap de la moneda y $tc=1$ en CLP.
+
+**`cambio_fondo`** aplica el traspaso del mes. Con pcje > 0, cada saldo en D y E mueve |pcje|% (prorrata afiliado)
+y el monto entra a A, B y C según su AUM (prorrata fondo); con pcje < 0, al revés.
+''')
+nb.co('''
+r_mf = dt.retornos_mf(fl)
+X3 = (cf.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).set_index('fecha')['pcje'].to_frame()
+      .join(r_mf[['A', 'E']].shift().rename(columns={'A': 'rA_1', 'E': 'rE_1'})).loc[par['ventana_desde']:].dropna())
+cop_p = cp_.ajustar_t(X3.to_numpy())
+rng = np.random.default_rng(0)
+estados = np.array([[-0.08, 0.00], [0.0, 0.0], [0.08, 0.0]])
+muestras = pd.DataFrame({f'r_A(t-1) = {e_[0]:+.0%}': rt.muestrear_pcje(cop_p, np.repeat(e_[None], 20000, 0), rng) for e_ in estados})
+print(f"nu = {cop_p['nu']:.0f}; pcje condicional (percentiles, %):")
+display(muestras.quantile([0.05, 0.25, 0.5, 0.75, 0.95]).round(2))
+B_nj = np.array([[[[10, 20, 30, 40, 50.0]] * 2]])
+B_rp = np.zeros_like(B_nj)
+for pc_ in [2.0, -2.0]:
+    Bn, _, S, sw = rt.cambio_fondo(B_nj, B_rp, np.array([pc_]))
+    print(f'pcje = {pc_:+.0f}%: saldo de la cohorte por fondo antes {B_nj[0, 0, 0]} → después {Bn[0, 0, 0].round(2)}; traspaso neto {sw[0].round(2)}')
+''')
+nb.co('''
+fac = list(F_hist.columns)
+merc = rt.Mercado(fac, CURV, NOD, CORTES, niv0, par['cob_aa'], D_rfe_fis, D_rfe_ind)
+merc.reiniciar(3)
+merc.paso(F_hist.iloc[-3:].to_numpy())
+h = np.zeros((2, len(nm.CATEGORIAS)))
+h[1, [nm.CATEGORIAS.index(c) for c in nm.RVE + nm.RFE]] = 1.0
+R_ = merc.categorias(h)
+print('Retorno por categoría en CLP (%) de los tres últimos meses: sin cobertura y con cobertura total (RFG y RFC van por la escalera)')
+display(pd.concat({str(F_hist.index[-3 + i_].date()): pd.DataFrame(R_[i_] * 100, index=['h=0', 'h=1'], columns=nm.CATEGORIAS)
+                   for i_ in range(3)}).round(2))
+Ri = merc.rfl_indice(np.array([[7.0, 7.0], [16.4, 16.4]]), np.full(3, 0.65))
+print('Índice RFL (%) de duración 7 y 16,4 [RFG, RFC]:'); print((Ri * 100).round(2))
+print('Δy swap CLP / USD por nodo (pb), último mes:', merc.dy[-1, 3:].round(1).tolist())
+cob_ = np.array([1e9, 1e9, 1e9])
+print('P&L NDF por 1.000 Mill. CLP de cobertura (Mill. CLP):', (rt.pnl_ndf(cob_, merc.fx) / 1e6).round(1).tolist())
+print('P&L swap CLP por DV01 de 10 Mill. CLP/pb en el nodo 5a (Mill. CLP):', (rt.pnl_swap(np.array([0, 1e7, 0, 0]), merc.dy[:, 3]) / 1e6).round(1).tolist())
+''')
+
+# ------------------------------------------------------------------ rebalanceo
+nb.md(r'''
+## 6. `rebalanceo.py`
+
+Problema común para un fondo, con objetivo $t$, cartera después de la deriva $\tilde w$, costo proporcional $c_k$ y
+aversión a desviarse $\gamma$:
+$$\min_w\ \frac{\gamma}{2}\lVert w-t\rVert^2+\sum_kc_k\lvert w_k-\tilde w_k\rvert\quad\text{s.a.}\quad
+\underline b\le w\le\bar b,\ \ \mathbf 1^\top w=1,\ \ Gw\le g .$$
+
+**Solución exacta (`resolver`).** Con multiplicadores $\nu$ (suma) y $\lambda$ (grupos) se define
+$a_k=t_k-(\nu+(G^\top\lambda)_k)/\gamma$. Cada coordenada es un umbral suave alrededor de $\tilde w_k$, recortado a
+la banda:
+$$w_k=\mathrm{clip}\big(S_{z_k}(a_k;\tilde w_k),\underline b_k,\bar b_k\big),\qquad
+S_z(a;\tilde w)=\begin{cases}a-z&a>\tilde w+z\\ \tilde w&|a-\tilde w|\le z\\ a+z&a<\tilde w-z\end{cases},\qquad z_k=c_k/\gamma .$$
+
+- $\sum_kw_k(\nu)$ es monótona, así que $\nu$ se obtiene por bisección; cada $\lambda_r$, por bisección
+  coordinada.
+- La **zona sin transar** es $|a_k-\tilde w_k|\le c_k/\gamma$: con $\gamma=0{,}05$, 10 pb de costo dejan ±2 pp.
+- La solución vectorizada coincide con cvxpy (error < $10^{-6}$).
+
+**Los dos esquemas (ambos con costo).**
+
+| Esquema | Objetivo $t$ | Costo $c$ | Restricciones |
+|---|---|---|---|
+| FFGG con costo | $w^\star(q)$ | tabla | bandas del Anexo 1, tope 1.A (grupo), tope 1.E (en $\bar b_{AA}$) |
+| MF con costo | $w^{bm}_f=\sum_bB_{b,f}w^\star(q_b)/A_f$, la cartera FFGG de sus propios afiliados | tabla | Cuadro A: RV mín./máx. y extranjero (grupos), estatales y alternativos (cajas) |
+
+El problema se resuelve en cada diciembre (y en la conversión) por categoría. El costo de transacción
+$A\sum_kc_k|w_k-\tilde w_k|$ (en la RFL, el de lo transado por peldaño) se descuenta del fondo.
+''')
+nb.co('''
+c = rb.costos(N['costos_transaccion'])
+gam = par['gamma_rebalanceo']
+lo_q, hi_q, G_q, g_q = rb.limites_ffgg(N['bandas_q'], nm.topes_q(N['topes_anexo2']))
+q0 = 81
+t_ = W_q.loc[q0].to_numpy()
+deriva = np.linspace(-0.06, 0.06, 121)
+k_ = nm.CATEGORIAS.index('RVEDEV')
+filas = []
+for d_ in deriva:
+    wt_ = t_.copy()
+    wt_[k_] += d_
+    wt_[nm.CATEGORIAS.index('RFG')] -= d_
+    w_ = rb.resolver(t_[None], wt_[None], c, gam, lo_q[q0][None], hi_q[q0][None], G_q, g_q[q0][None])[0]
+    filas.append({'deriva': d_ * 100, 'w_tilde': wt_[k_] * 100, 'w_nuevo': w_[k_] * 100, 'transado': (w_ - wt_)[k_] * 100})
+ej = pd.DataFrame(filas)
+fig, axs = plt.subplots(1, 2, figsize=(13, 3.8))
+axs[0].plot(ej['w_tilde'], ej['w_nuevo'], color=gr.SERIES[0], label='FFGG con costo')
+axs[0].plot(ej['w_tilde'], np.full(len(ej), t_[k_] * 100), color=gr.SERIES[1], ls='--', label='objetivo w*(q)')
+axs[0].plot(ej['w_tilde'], ej['w_tilde'], color=gr.TINTA2, lw=0.8, ls=':', label='sin transar')
+axs[0].axhspan(lo_q[q0][k_] * 100, hi_q[q0][k_] * 100, color=gr.SERIES[2], alpha=0.08, label='banda Anexo 1')
+axs[0].set(title=f'RVEDEV en q = {q0}: peso después de rebalancear vs. después de la deriva', xlabel='w tras deriva (%)', ylabel='w nuevo (%)')
+axs[0].legend(fontsize=7)
+for cc_ in [5, 15, 50]:
+    cx = c.copy()
+    cx[k_] = cc_ / 1e4
+    tr_ = [rb.resolver(t_[None], (t_ + np.eye(10)[k_] * d_ - np.eye(10)[1] * d_)[None], cx, gam, lo_q[q0][None], hi_q[q0][None], G_q, g_q[q0][None])[0][k_]
+           - (t_[k_] + d_) for d_ in deriva]
+    axs[1].plot(deriva * 100, np.array(tr_) * 100, label=f'c = {cc_} pb')
+axs[1].set(title='Transado según la deriva y el costo (γ = 0,05)', xlabel='deriva (pp)', ylabel='transado (pp)')
+axs[1].legend()
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/f01_rebalanceo.png')
+''')
+nb.co('''
+lo5, hi5, G5, g5 = rb.limites_mf(N['limites_mf'])
+B_ej = np.zeros((1, 3, 2, 5))
+B_ej[0, :, 0, 0] = [60, 30, 10]
+B_ej[0, :, 0, 4] = [5, 15, 80]
+W_coh = W_q.loc[[0, 61, 141]].to_numpy()
+bm = rb.benchmark_mf(B_ej, W_coh)
+w_mf = rb.resolver(bm.copy(), bm.copy(), c, gam, lo5, hi5, G5, np.broadcast_to(g5, (1, 5, 3)))
+print('Fondos A y E con afiliados de tres cohortes (q = 0, 61 y 141): benchmark FFGG y cartera que respeta el Cuadro A')
+pd.concat({'benchmark': pd.DataFrame(bm[0][[0, 4]] * 100, index=['A', 'E'], columns=nm.CATEGORIAS),
+           'con Cuadro A': pd.DataFrame(w_mf[0][[0, 4]] * 100, index=['A', 'E'], columns=nm.CATEGORIAS)}).round(1).assign(
+    RV=lambda df_: df_[nm.RV].sum(axis=1), extranjero=lambda df_: df_[nm.RVE + nm.RFE].sum(axis=1))
+''')
+
+# ------------------------------------------------------------------ portafolios
+nb.md(r'''
+## 7. `portafolios.py`
+
+**`LPEscalera`** asigna la RFL de los diez FFGG sobre la escalera con el stock de mercado como tope. La matriz tiene
+estructura fija; en cada resolución cambian las duraciones de los peldaños, los lados derechos y las cotas. Con
+compras $b$, ventas $q\le x$, compra fuera de stock $f$ (queda en IIF), holguras del corredor $s,e$ y desvíos de la
+duración preferida $d,o$:
+$$\min\ \sum_{g,s}c_s(b+q)+M\sum f+\kappa\sum_g(s_g+e_g)+\epsilon\sum_g(d_g+o_g)$$
+$$\text{s.a.}\ \ \sum_{s\in c}(b-q)_{g,s}+f_{g,c}=T_{g,c}-\sum_{s\in c}x_{g,s},\qquad \sum_g(b-q)_{g,s}\le\max\big(\bar N_s-\textstyle\sum_gx_{g,s},0\big),$$
+$$\underline D_gT_g\le\sum_sD_s(x+b-q)_{g,s}+s_g,\qquad \sum_sD_s(x+b-q)_{g,s}-e_g\le\overline D_gT_g,\qquad
+\sum_sD_s(x+b-q)_{g,s}+d_g-o_g=D^\star_gT_g .$$
+
+- $T_{g,c}$ es el monto objetivo de RFG y RFC que sale del reportafoleo por categoría.
+- $D^\star$ es el centro del corredor en E6–E10 y la duración de mercado en E1–E5, donde no hay corredor.
+- $\kappa=1$ hace casi duro el corredor. $\epsilon=10^{-3}$ por año de desvío supera el costo de acercarse a la duración preferida
+  cuando el stock lo permite.
+- El déficit que el stock no permite cubrir se lleva a swaps CLP receptores en el enganche, con el LED conjunto.
+''')
+nb.co('''
+lp_ = pf.LPEscalera(2, esc.cat)
+D_ = esc.D[0]
+mv_ = esc.mv()[0]
+x0 = np.vstack([V0[:, :].sum(0) * 0.5, V0[:, :].sum(0) * 0.5])
+T_ = np.column_stack([(x0 * (esc.cat == 0)).sum(1), (x0 * (esc.cat == 1)).sum(1)]) * 1.05
+c_s = np.where(esc.cat == 0, 5e-4, 15e-4)
+for fac_ in [1.0, 0.6, 0.4]:
+    r_ = lp_.resolver(x0, D_, mv_ * fac_, T_, np.array([np.nan, 14.4]), np.array([np.nan, 18.4]), np.array([7.0, 16.4]), c_s)
+    d_ = (r_['x'] @ D_) / r_['x'].sum(1)
+    print(f'stock x {fac_:.1f}: duración lograda {d_.round(2)}, déficit E6 (años) {r_["deficit"][1] / T_[1].sum():.2f}, '
+          f'fuera de stock {r_["fuera"].sum() / T_.sum() * 100:.1f}% del monto')
+''')
+
+# ------------------------------------------------------------------ motor
+nb.md(r'''
+## 8. `motor.py`
+
+**`etiquetas`** calcula, por mes, el $q$ y la etapa de cada cohorte, la indicadora cohorte → etiqueta y el $q$ de
+cada etiqueta E1–E10.
+
+**Cartera (`Cartera`).** Cada fondo tiene clases agregadas $a_k$ (CLP), tenencia por peldaño $h_s$, caja, libro de
+swaps $\text{DV01}_{mon,k}$ por moneda y nodo, MtM y garantía posteada $g$. Solo los swaps USD postean garantía:
+$$A=\sum_ka_k+\sum_sh_sP_su_s+\text{caja}+\text{MtM}_{CLP}+(g_{USD}+\text{MtM}_{USD})\,tc,\qquad g_{USD}=\max(-\text{MtM}_{USD},0),\quad g_{CLP}=0,$$
+de modo que el MtM USD positivo cuenta pero no es invertible y el MtM CLP se lleva con su signo hasta liquidarse.
+
+**`simular`** corre $n$ trayectorias de $T$ meses para dos regímenes con costo: MF y FFGG. En
+cada mes:
+
+1. **Demografía** (`Poblacion.paso`): muertes, pensiones (prima RV $\pi^{RV}$), ingresos, aportes, CRP y pagos RP.
+   En los MF, aportes y CRP de cada cohorte se reparten entre fondos según sus saldos positivos,
+   $\max(B_f,0)/\sum_{f'}\max(B_{f'},0)$ (fondo por defecto si la cohorte no tiene saldo).
+2. **Cambio de fondo (MF):** $\text{pcje}_t\mid(r^A_{t-1},r^E_{t-1})$ y
+   `cambio_fondo`, con costo $|\text{traspaso}|\sum_kc_kw_k$.
+3. **Flujo neto prorrateado antes de los retornos** (`prorratear`):
+   $X=$ aportes $-$ pago RP $-$ prima RV $-$ herencias $+$ traspaso $+$ caja. Cada categoría recibe $Xv_k/V$. En la
+   RFL, `comprar` compra a prorrata del stock de mercado de la categoría y vende a prorrata de la tenencia. Lo que no
+   cabe en el stock libre $\bar N_s-\sum_gx_{g,s}$ queda en IIF.
+4. **Mercado:** clases agregadas $a_k(1+R_k)$; escalera `Escalera.mes`, con cupones y vencimientos a caja; NDF
+   $-\text{cob}\cdot fx$ a caja, con cobertura $h$ del $t_0$ (MF) o del benchmark y mínimo de la letra D (FFGG);
+   forwards UF/CLP $-X(\text{UF}_t-\text{UF}_{t-1})$ a caja, con $X$ las UF vendidas a plazo por toda la RFL en UF
+   (fijadas en el último reportafoleo; sin carry).
+5. **Swaps y garantía** (`swaps_mes`): $\text{MtM}_1=\text{MtM}+\text{P\&L}$. En los USD, si $g$ sube, se vende
+   según `regla_garantia` (`vender_regla`); si baja, lo devuelto va a caja. Luego decae $\delta=\text{MtM}_1/M$: en
+   USD, si es positivo se cobra a caja y si es negativo se paga con la garantía; en CLP se liquida en caja con su
+   signo.
+6. **Diciembre:** `Escalera.diciembre` (envejecer, emitir, revalorizar). Con `theta` (calce), la emisión por tipo
+   es $\max(\text{Dem}_c/\theta_c-\text{stock vivo}_c,0)/\text{UF}$, con la demanda de los FFGG con costo (MF antes
+   de la conversión).
+7. **Retorno** $r=A_{fin}/(A_{ini}+X^{dem})-1$, aplicado a los saldos por cohorte. En los FFGG, las cohortes que
+   cambian de etiqueta trasladan su parte de la cartera en especie (`trasladar`) con
+   $P_{ab}=T_{ab}/\sum_{b'}T_{ab'}$ y $T_{ab}=\sum_cB_c\,\mathbb 1[\ell_{m-1}(c)=a]\,\mathbb 1[\ell_m(c)=b]$; la garantía
+   que sobra por neteo vuelve a caja (`liberar`).
+8. **Reportafoleo en diciembre** (`reportafoleo`): la caja pasa a IIF, `resolver` por categoría con costo, RFL por `LPEscalera` (FFGG) o compra a prorrata del stock libre y venta a prorrata
+   de la tenencia (MF), y costos. Luego, el **enganche** por DV01 total por moneda:
+   $\text{DV01}^{obj}=A\sum_kb_kD^{bm}_k-\text{DV01}^{fis}$, con el LED conjunto en los FFGG y en los MF. Si el libro vigente
+   cambia de signo se cierra; si excede, se cierra la fracción $1-|\text{DV01}^{obj}|/|\text{DV01}|$. El MtM USD
+   positivo cerrado va a caja y el negativo se paga con la garantía; el MtM CLP cerrado se liquida en caja con su
+   signo. Lo que falta se abre en el nodo de `plazo_swap`, con su costo
+   descontado del fondo. Al final se fija el nocional del forward UF:
+   $X=\big(\sum_{s\in UF}x_s+\text{CFI}\cdot1_{UF}\big)/\text{UF}$.
+9. **Conversión** (31-03-2027): cada variante FFGG nace de su variante MF por traslado en especie con
+   $P_{f\ell}=B_{\ell f}/\sum_{\ell'}B_{\ell'f}$; luego reportafoleo y enganche. El MF cambia a su benchmark de
+   afiliados en el primer diciembre tras la conversión.
+
+Las salidas son arreglos `float32` con un eje de variante $V$ de largo 1 (con costo). `simular_paralelo` reparte las
+trayectorias en bloques con semilla propia (`SeedSequence(semilla).spawn`) que corren en procesos aparte y une las
+salidas. Se listan en `02_resultados`.
+''')
+nb.guardar(sys.argv[1] + '/jupyter/01_funciones.ipynb')

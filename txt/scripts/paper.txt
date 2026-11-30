@@ -1,0 +1,1445 @@
+# Script propio (Claude): arma outputs/paper/paper.tex desde outputs/tablas y outputs/figuras y compila el PDF.
+# Librerias externas: pandas, numpy. Requiere pdflatex.
+import sys, json, shutil, subprocess
+import numpy as np
+import pandas as pd
+
+R = sys.argv[1]
+TB = f'{R}/outputs/tablas'
+O = f'{R}/outputs/paper'
+shutil.rmtree(O, ignore_errors=True)
+shutil.copytree(f'{R}/outputs/figuras', f'{O}/fig')
+S = json.load(open(f'{TB}/resumen.json'))
+SE = json.load(open(f'{TB}/resumen_escenarios.json'))
+ES = SE['escenarios']
+esce = pd.read_csv(f'{TB}/r_escenarios_emision.csv', header=[0, 1], index_col=0)
+
+
+def n(x, d=0):
+    s = f'{x:,.{d}f}'
+    return s.replace(',', '§').replace('.', ',').replace('§', '.').replace('-', '$-$') if not pd.isna(x) else '--'
+
+
+reb = pd.read_csv(f'{TB}/r_rebalanceo.csv', index_col=0)
+aum = pd.read_csv(f'{TB}/r_aum_diciembres.csv', index_col=0)
+conv = pd.read_csv(f'{TB}/r_conversion.csv', header=[0, 1], index_col=0)
+tim = pd.read_csv(f'{TB}/r_timing.csv', index_col=[0, 1])
+rut = pd.read_csv(f'{TB}/r_rutas_montos.csv', index_col=0)
+der = pd.read_csv(f'{TB}/r_derivados.csv', index_col=0)
+dreg = pd.read_csv(f'{TB}/r_derivados_regimen.csv', index_col=0)
+te_reg = pd.read_csv(f'{TB}/r_te_regimen.csv', index_col=0)
+te_lab = pd.read_csv(f'{TB}/r_te_ffgg.csv', index_col=0)
+dur = pd.read_csv(f'{TB}/r_duracion.csv', index_col=0)
+des = pd.read_csv(f'{TB}/r_que_desaparece.csv', index_col=0)
+vp = pd.read_csv(f'{TB}/r_validacion_pcje.csv', index_col=0)
+esc0 = pd.read_csv(f'{TB}/r_escalera_t0.csv', index_col=0)
+ar1 = pd.read_csv(f'{TB}/r_emisiones_ar1.csv', index_col=[0, 1])
+stk = pd.read_csv(f'{TB}/r_stock.csv', index_col=0)
+part = pd.read_csv(f'{TB}/r_participacion_stock.csv', header=[0, 1], index_col=0)
+fcomp = pd.read_csv(f'{TB}/r_flujos_componentes.csv', header=[0, 1], index_col=0)
+dvc = pd.read_csv(f'{TB}/r_corredor_dv01.csv', header=[0, 1], index_col=0)
+led = pd.read_csv(f'{TB}/r_led.csv', header=[0, 1], index_col=0)
+ltc = pd.read_csv(f'{TB}/r_led_techo.csv', header=[0, 1], index_col=0)
+par = pd.read_excel(f'{R}/data/normativa/limites_parametros.xlsx', sheet_name='parametros').set_index('parametro')
+cost = pd.read_excel(f'{R}/data/normativa/limites_parametros.xlsx', sheet_name='costos_transaccion')
+rb_ = S['rebalanceo']
+dg = S['derivados']
+te = S['te']
+MC, FC = 'MF con costo', 'FFGG con costo'
+REG = [MC, FC]
+LREG = {MC: 'Multifondos', FC: 'FFGG'}
+LROL = {'rfg_uf': 'Gobierno UF', 'rfg_clp': 'Gobierno pesos', 'rfc_uf': 'Corporativo UF', 'total': 'Total'}
+
+t_conv = '\n'.join(f"{k} & {n(r[('MF', 'p50')])} & {n(r[('FFGG', 'p50')])} & {n(r[('traspaso', 'p5')])} & "
+                   f"{n(r[('traspaso', 'p50')])} & {n(r[('traspaso', 'p95')])} \\\\" for k, r in conv.iterrows())
+t_reb = '\n'.join(f"{LREG[r_]} & {n(reb.loc[r_, 'turnover anual (% AUM)'], 1)} & {n(reb.loc[r_, 'costo rebalanceo (pb/año)'], 2)} & "
+                  f"{n(reb.loc[r_, 'costo cambio de fondo (pb/año)'], 2)} & {n(reb.loc[r_, 'costo NDF (pb/año)'], 2)} & "
+                  f"{n(reb.loc[r_, 'costo swaps (pb/año)'], 2)} & {n(reb.loc[r_, 'costo forward UF (pb/año)'], 2)} & {n(reb.loc[r_, 'costo total (pb/año)'], 2)} & "
+                  f"{n(reb.loc[r_, 'desvío medio del objetivo (pp)'], 1)} \\\\" for r_ in REG)
+SEL = ['dic-27', 'dic-30', 'dic-35', 'dic-40', 'dic-50', 'dic-60', 'dic-80', 'dic-2100']
+fe = lambda k: 'Dic. ' + (k[4:] if len(k) > 6 else '20' + k[4:])
+t_aum = '\n'.join(f"{fe(k)} & {n(r[MC + ' p50'])} & {n(r[FC + ' p50'])} & {n(r['FFGG / MF con costo − 1 (%)'], 1)} \\\\" for k, r in aum.loc[SEL].iterrows())
+RT = ['D→A', 'D→B', 'D→C', 'E→A', 'E→B', 'E→C', 'A→D', 'A→E', 'B→D', 'B→E', 'C→D', 'C→E']
+t_tim = '\n'.join(f"{k.replace('→', '$\\to$')} & {n(rut.loc[k, 'hist: US$ Mill./año'])} & {n(rut.loc[k, 'sim 2027–36: US$ Mill./año (p50)'])} & "
+                  f"{n(tim.loc[(k, 1), 'hist: timing neto (pp)'], 2)} & {n(tim.loc[(k, 3), 'hist: timing neto (pp)'], 2)} & "
+                  f"{n(tim.loc[(k, 12), 'hist: timing neto (pp)'], 2)} & {n(tim.loc[(k, 12), 'sim: timing neto p50 (pp)'], 2)} \\\\" for k in RT)
+t_der = '\n'.join(f"{fe(k)} & {n(r['DV01 USD FFGG (p50)'], 1)} & {n(r['DV01 CLP FFGG (p50)'], 1)} & "
+                  f"{n(r['DV01 USD MF (p50)'], 1)} & {n(r['DV01 CLP MF (p50)'], 1)} & {n(r['uso LED máximo por etiqueta (%)'])} & "
+                  f"{n(r['cobertura NDF FFGG (US$ Mill.)'])} & {n(r['cobertura NDF MF (US$ Mill.)'])} & "
+                  f"{n(r['forward UF FFGG (US$ Mill.)'])} & {n(r['forward UF MF (US$ Mill.)'])} & {n(r['P&L forward UF FFGG (anual, p50)'])} \\\\" for k, r in der.loc[SEL].iterrows())
+t_dreg = '\n'.join(f"{LREG[r_]} & {n(dreg.loc[r_, 'DV01 USD medio (US$ Mill./pb)'], 1)} & {n(dreg.loc[r_, 'DV01 CLP medio (US$ Mill./pb)'], 1)} & "
+                   f"{n(dreg.loc[r_, 'posteo (US$ Mill./año, p50)'])} & {n(dreg.loc[r_, 'devolución a caja (US$ Mill./año, p50)'])} & "
+                   f"{n(dreg.loc[r_, 'venta por garantía (US$ Mill./año, p50)'])} & {n(dreg.loc[r_, 'venta por garantía (US$ Mill./año, p95)'])} & "
+                   f"{n(dreg.loc[r_, 'venta por garantía, peor año (US$ Mill., p95)'])} & {n(dreg.loc[r_, 'de la venta: primer balde (%)'])} \\\\" for r_ in REG)
+t_esc = '\n'.join(f"{LROL[k]} & {n(r['stock (US$ Mill.)'])} & {n(r['AFP (US$ Mill.)'])} & {n(r['participación AFP (%)'], 1)} & "
+                  f"{n(r['duración mercado'], 2)} & {n(r['duración AFP'], 2)} & {n(r['nemotécnicos vigentes'])} \\\\" for k, r in esc0.iterrows())
+t_ar1 = '\n'.join(f"{'Gobierno' if k[0] == 'RFG' else 'Corporativo'} & {k[1]} & {n(r['a'], 2)} & {n(r['b'], 3)} & {n(r['σ(ε)'], 3)} & {n(r['E0 (US$ Mill.)'])} \\\\"
+                  for k, r in ar1.iterrows())
+t_te = '\n'.join(f"{LREG[r_]} & {n(te_reg.loc[r_, 'TE total (%, p50)'], 2)} & {n(te_reg.loc[r_, 'TE sin swaps USD (%, p50)'], 2)} & "
+                 f"{n(te_reg.loc[r_, 'TE sin swaps (%, p50)'], 2)} & {n(te_reg.loc[r_, 'TE sin forwards UF (%, p50)'], 2)} & {n(te_reg.loc[r_, 'TE > máximo (% de etiquetas-mes)'], 1)} & "
+                 f"{n(te_reg.loc[r_, 'TE sin swaps USD > máximo (%)'], 1)} \\\\" for r_ in REG)
+tec = pd.read_csv(f'{TB}/r_te_componentes.csv', index_col=0)
+t_tecomp = '\n'.join(f"{k} & " + ' & '.join(n(x, 2) for x in r) + ' \\\\' for k, r in tec.iterrows())
+t_tel = '\n'.join(f"{k} & {n(r['total'], 2)} & {n(r['sin swaps USD'], 2)} & {n(r['sin swaps'], 2)} & {n(r['TE > máximo (% de meses)'], 1)} \\\\"
+                  for k, r in te_lab.iterrows())
+t_dur = '\n'.join(f"{fe(k)} & {n(r[[f'E{i}' for i in range(1, 6)]].mean(), 2)} & " + ' & '.join(n(r[e], 2) for e in ['E6', 'E7', 'E8', 'E9', 'E10']) + ' \\\\'
+                  for k, r in dur.loc[SEL].iterrows())
+t_dur += '\n\\addlinespace\nPiso del corredor & -- & ' + ' & '.join(n(x, 1) for x in S['corredor_min'].values()) + ' \\\\'
+t_stk = '\n'.join(f"{fe(k)} & {n(r['RFL que no cupo, FFGG con costo (US$ Mill./año, p50)'])} & "
+                  f"{n(r['RFL que no cupo, FFGG con costo (% del AUM)'], 1)} & {n(r['RFL que no cupo, MF con costo (US$ Mill./año, p50)'])} & "
+                  f"{n(r['déficit de duración E6 (años, p50)'], 2)} & {n(r['déficit de duración E6 (años, p95)'], 2)} & "
+                  f"{n(r['participación FFGG máx. por celda (%)'])} \\\\" for k, r in stk.loc[SEL].iterrows())
+rj = lambda x_, c_: f'\\textcolor{{rojo}}{{{x_}}}' if c_ else x_
+t_dvc = '\n'.join(f"{fe(k)} & " + ' & '.join(rj(n(dvc.loc[k, (e_, c_)], 1), c_ == 'no cubierto' and dvc.loc[k, (e_, c_)] > 0.05) for e_ in ['E6', 'E7']
+                                                                for c_ in ['DV01 piso', 'DV01 bonos', 'DV01 swap CLP', 'déficit físico', 'no cubierto']) + ' \\\\'
+                  for k in SEL)
+LF, LM = 'FFGG (p50, % del fondo)', 'MF (p50, % del fondo)'
+LIMF = dict(E1=3.0, E5=3.0, E6=2.5, E7=2.5, E10=2.5, A=3.0, C=2.5, E=2.0)
+t_led = '\n'.join(f"{fe(k)} & " + ' & '.join([rj(n(led.loc[k, (LF, e_)], 2), led.loc[k, (LF, e_)] >= 0.995 * LIMF[e_]) for e_ in ['E1', 'E5', 'E6', 'E7', 'E10']]
+                                                                + [n(ltc.loc[k, ('FFGG en el techo (% tray.)', 'E6')], 0)]
+                                                                + [rj(n(led.loc[k, (LM, f_)], 2), led.loc[k, (LM, f_)] >= 0.995 * LIMF[f_]) for f_ in ['A', 'C', 'E']]) + ' \\\\'
+                  for k in SEL)
+MESP = [('participación FFGG máx. por celda (%)', 'Participación máxima en una celda (\\%)', 0, None),
+        ('RFL que no cupo (% del AUM)', 'RFL que no cabe en el stock (\\% del patrimonio)', 2, None),
+        ('duración E6 (años)', 'Duración RFL de la etapa 6 (años)', 2, lambda v_: v_ < SE['piso_e6'] - 1e-6),
+        ('déficit DV01 físico E6–E10 (US$ Mill./pb)', 'Déficit DV01 físico, etapas 6--10', 1, None),
+        ('no cubierto E6–E10, p95 (US$ Mill./pb)', 'No cubierto por swap, p95', 1, lambda v_: v_ > 0.05),
+        ('DV01 swap CLP FFGG (US$ Mill./pb)', 'DV01 del swap en pesos', 1, None),
+        ('LED E6 (% del fondo)', 'LED de la etapa 6 (\\% del fondo)', 2, lambda v_: v_ >= 0.995 * 2.5),
+        ('forward UF vendido (% del AUM)', 'Forward UF vendido (\\% del patrimonio)', 1, None),
+        ('P&L forward UF (pb del AUM)', 'Resultado del forward UF (pb del patrimonio)', 0, None)]
+t_esce = '\n'.join(f"{lab_} & " + ' & '.join(rj(n(esce.loc[f_, (c_, g_)], d_), r_ is not None and r_(esce.loc[f_, (c_, g_)]))
+                                           for f_ in ['dic-50', 'dic-2100'] for g_ in ['1%', '3%', '6%', 'calce']) + ' \\\\'
+                  for c_, lab_, d_, r_ in MESP)
+anio_p = lambda v_: f'en {v_}' if v_ else 'nunca antes de 2100'
+ESC = ['1%', '3%', '6%', 'calce']
+llab = pd.read_csv(f'{TB}/r_led_etiqueta.csv', header=[0, 1, 2], index_col=0)
+ltot = pd.read_csv(f'{TB}/r_led_total.csv', header=[0, 1], index_col=0)
+t_lede6 = '\n'.join(f"{fe(k)} & " + ' & '.join(f"{n(llab.loc[k, (g_, 'E6', 'DV01 CLP')], 1)} & " + rj(n(llab.loc[k, (g_, 'E6', 'EME/V (%)')], 2), llab.loc[k, (g_, 'E6', 'EME/V (%)')] >= 0.995 * 2.5)
+                                               for g_ in ESC) + f" & {n(ltot.loc[k, ('calce', 'EME/V (%)')], 2)} \\\\" for k in SEL)
+dns_ = pd.read_csv(f'{TB}/r_densidad_flujos.csv', index_col=[0, 1, 2], dtype={'periodo': str})
+CV = 'conversión mar-27'
+LTIP = {'forward UF': 'Forward UF', 'NDF': 'NDF', 'spot USD': 'Spot US\\$', 'RFG': 'Gobierno', 'RFC': 'Corporativa', 'RVN': 'RV nacional',
+        'RVE': 'RV extranjera', 'RFE': 'RF extranjera', 'AA': 'Alternativos', 'IIF': 'IIF'}
+fila_d = lambda t_, y_: (f"{LTIP[t_]} & {'Conv.' if y_ == CV else y_} & "
+                         + ' & '.join(f"{n(dns_.loc[(t_, str(y_), g_), 'p5'])} & {n(dns_.loc[(t_, str(y_), g_), 'p50'])} & {n(dns_.loc[(t_, str(y_), g_), 'p95'])}" for g_ in ESC) + ' \\\\')
+t_dcob = '\n'.join(fila_d(t_, y_) for t_ in ['forward UF', 'NDF', 'spot USD'] for y_ in [CV, 2030, 2050])
+t_dotros = '\n'.join(fila_d(t_, y_) for y_ in [CV, 2050] for t_ in ['RFG', 'RFC', 'RVN', 'RVE', 'RFE', 'AA', 'IIF'])
+t_dotros = t_dotros.replace('\\\\\nGobierno & 2050', '\\\\\n\\addlinespace\nGobierno & 2050')
+q50 = lambda t_, y_, g_: dns_.loc[(t_, str(y_), g_), 'p50']
+pty = pd.read_csv(f'{TB}/r_participacion_escenarios.csv', header=[0, 1, 2], index_col=0)
+ptr = pd.read_csv(f'{TB}/r_participacion_tramo.csv', header=[0, 1, 2], index_col=0)
+ptd = pd.read_csv(f'{TB}/r_participacion_densidad.csv', index_col=[0, 1, 2], dtype={'periodo': str})
+fas = pd.read_csv(f'{TB}/r_usd_fases.csv', index_col=[0, 1, 2])
+dsb = pd.read_csv(f'{TB}/r_descomposicion_rfl_escenarios_bloques.csv', header=[0, 1], index_col=0)
+dsp = pd.read_csv(f'{TB}/r_descomposicion_rfl_escenarios_pct.csv', header=[0, 1], index_col=0)
+dab = pd.read_csv(f'{TB}/r_descomposicion_rfl_bloques.csv', header=[0, 1], index_col=0)
+CMP = ['flujo neto', 'cupón', 'vencimiento', 'compra/venta neta', 'rentabilidad']
+AFP_ = 'AFP (MF hasta mar-27, FFGG con costo)'
+MFC_ = 'MF con costo (contrafactual)'
+pt0 = ptd.loc[('RFL', 't0 (MF)', 'calce'), 'p50']
+t_pty = '\n'.join(f"{fe(k)} & " + ' & '.join(n(pty.loc[k, (g_, t_, 'p50')], 0) for g_ in ESC for t_ in ['RFG', 'RFC', 'RFL']) + ' \\\\' for k in SEL)
+TRS = list(ptr.columns.get_level_values(2).unique())
+t_ptr = '\n'.join(f"{'Gobierno' if t_ == 'RFG' else 'Corporativo'} {l_} & " + ' & '.join(n(ptr.loc[k, (g_, t_, l_)], 0) for g_ in ['1%', 'calce'] for k in ['dic-30', 'dic-50', 'dic-75']) + ' \\\\'
+                   for t_ in ['RFG', 'RFC'] for l_ in TRS)
+FSS = list(fas.index.get_level_values(0).unique())
+LFS = {f_: f_.replace('mar-27', 'marzo 2027').replace('abr–sep 27', 'abr.--sep. 2027').replace('oct 27–mar 28', 'oct. 2027--mar. 2028').replace('abr–dic 28', 'abr.--dic. 2028').replace('–', '--') for f_ in FSS}
+t_fas = '\n'.join(f"{LFS[f_]} & {'Spot US\\$' if i_ == 'spot USD' else 'NDF'} & " + ' & '.join(n(fas.loc[(f_, i_, g_), 'p50']) for g_ in ESC)
+                   + f" & {n(fas.loc[(f_, i_, 'calce'), 'p5'])} & {n(fas.loc[(f_, i_, 'calce'), 'p95'])} \\\\" for f_ in FSS for i_ in ['NDF', 'spot USD'])
+BLQS = list(dsb.index)
+t_dsb = '\n'.join(f"{g_} & {b_.replace('–', '--')} & " + ' & '.join(n(dsb.loc[b_, (g_, c_)]) for c_ in CMP) + f" & {n(dsb.loc[b_, g_].sum())} \\\\" for g_ in ESC for b_ in BLQS)
+t_dsb = t_dsb.replace('\\\\\n3\\%', '\\\\\n\\addlinespace\n3\\%').replace('\\\\\n6\\%', '\\\\\n\\addlinespace\n6\\%').replace('\\\\\ncalce', '\\\\\n\\addlinespace\ncalce')
+t_dsb = t_dsb.replace('1% &', '1\\% &').replace('3% &', '3\\% &').replace('6% &', '6\\% &').replace('calce &', 'Calce &')
+t_dab = '\n'.join(f"{'AFP' if s_ == AFP_ else 'MF contrafactual'} & {b_.replace('–', '--')} & " + ' & '.join(f"{n(dab.loc[b_, (s_, c_)])} ({n(abs(dab.loc[b_, (s_, c_)]) / dab.loc[b_, s_].abs().sum() * 100, 0)}\\%)" for c_ in CMP)
+                   + f" & {n(dab.loc[b_, s_].sum())} \\\\" for s_ in [AFP_, MFC_] for b_ in dab.index)
+frase_dens = (f"en 2050 la mediana de la compra neta de bonos corporativos es de US\\$ {n(q50('RFC', 2050, '1%'))} millones con "
+              f"1\\%, {n(q50('RFC', 2050, '3%'))} con 3\\%, {n(q50('RFC', 2050, '6%'))} con 6\\% y {n(q50('RFC', 2050, 'calce'))} con el calce; "
+              f"la de bonos de gobierno, de {n(q50('RFG', 2050, '1%'))}, {n(q50('RFG', 2050, '3%'))}, {n(q50('RFG', 2050, '6%'))} y "
+              f"{n(q50('RFG', 2050, 'calce'))}, respectivamente. La contraparte es la compra de IIF, cuya mediana en 2050 va de "
+              f"{n(q50('IIF', 2050, '1%'))} millones con 1\\% a {n(q50('IIF', 2050, 'calce'))} con el calce.")
+NODL = ['2a', '5a', '8a', '10a']
+t_part = '\n'.join(f"{LROL[r_]} & " + ' & '.join(n(part.loc[f, ('FFGG', f'{r_} {k_}')]) for f in ['dic-30', 'dic-40'] for k_ in NODL) + ' \\\\'
+                   for r_ in ['rfg_uf', 'rfg_clp', 'rfc_uf'])
+t_fc = '\n'.join(f"{k} & " + ' & '.join(n(r[(FC, c_)]) for c_ in ['flujo neto', 'rebalanceo']) + ' & '
+                 + ' & '.join(n(r[(MC, c_)]) for c_ in ['flujo neto', 'cambio de fondo', 'rebalanceo']) + ' \\\\'
+                 for k, r in fcomp.loc[[2028, 2030, 2035, 2040, 2050]].iterrows())
+t_des = '\n'.join(f"{k} & {n(r['desv. mensual (p50)'])} & {n(r['p1 mensual'])} & {n(r['p99 mensual'])} & {n(r['ρ con r_A(t−1)'], 2)} \\\\"
+                  for k, r in des.iterrows())
+t_vp = '\n'.join(f"{k} & {n(r['observado'], 2)} & {n(r['simulado'], 2)} & {n(r['obs_p10'], 2)} & {n(r['sim_p10'], 2)} & "
+                 f"{n(r['obs_p90'], 2)} & {n(r['sim_p90'], 2)} \\\\" for k, r in vp.iterrows())
+t_cost = ' & '.join(cost['categoria']) + ' \\\\\n\\midrule\n' + ' & '.join(n(x) for x in cost['costo_pb']) + ' \\\\'
+PAR = [('gamma_rebalanceo', '$\\gamma$', 2), ('costo_ndf_pb', 'Costo de renovación NDF (pb/mes)', 1), ('costo_fwd_uf_pb', 'Costo de renovación del forward UF (pb/mes)', 1),
+       ('costo_swap_pb_usd', 'Costo de transar swaps USD (pb de DV01)', 1), ('costo_swap_pb_clp', 'Costo de transar swaps CLP (pb de DV01)', 1),
+       ('plazo_swap', 'Nodo de los swaps nuevos (años)', 0), ('shock_led_pb', 'Shock del LED (pb)', 0),
+       ('plazo_swap_meses', 'Plazo de los swaps (meses)', 0), ('madurez_max_anios', 'Peldaños de la escalera (años)', 0),
+       ('te_ventana_meses', 'Ventana del TE (meses)', 0), ('g_salario', 'Crecimiento real del salario', 3), ('g_emision', 'Crecimiento real de la emisión', 3),
+       ('tasa_jubilacion_tardia', 'Hazard de pensión tardía (anual)', 2), ('sigma_mort', '$\\sigma$ del shock de mortalidad', 3),
+       ('theta_ingresos', '$\\theta$ de ingresos', 0), ('pi_rv_casos', 'Casos en renta vitalicia', 2),
+       ('i_rp', 'Tasa técnica RP', 3), ('rho_crp', 'Rentabilidad CRP (real)', 3), ('cob_aa', 'Alternativos sin exposición cambiaria', 2)]
+t_par = '\n'.join(f"{lab} & {n(float(par.loc[k, 'valor']), d)} \\\\" for k, lab, d in PAR)
+cv = S['conv']
+vende = sorted(cv.items(), key=lambda kv: kv[1])[:3]
+compra = sorted(cv.items(), key=lambda kv: -kv[1])[:3]
+e15_40 = np.mean([S['dur_lab_dic40'][f'E{i}'] for i in range(1, 6)])
+e15_27 = np.mean([S['dur_lab_dic27'][f'E{i}'] for i in range(1, 6)])
+sat = S['anio_saturacion']
+D = dict(
+    n=S['n'], aum_t0=n(S['aum_t0']), aum_mar=n(S['aum_mar27']), aum_p5=n(S['aum_mar27_p5']), aum_p95=n(S['aum_mar27_p95']),
+    nf_p=n(S['nf_puente']), sw_p=n(S['sw_puente']), conv_b=n(S['conv_bruto']), conv_c=n(S['costo_conv']), conv_pb=n(S['costo_conv_pb'], 1),
+    v1=vende[0][0], v1x=n(-vende[0][1]), v2=vende[1][0], v2x=n(-vende[1][1]), c1=compra[0][0], c1x=n(compra[0][1]), c2=compra[1][0], c2x=n(compra[1][1]),
+    rot_k=n(rb_[FC]['turnover anual (% AUM)'], 1), rot_mc=n(rb_[MC]['turnover anual (% AUM)'], 1),
+    ct_k=n(rb_[FC]['costo total (pb/año)'], 1), ct_m=n(rb_[MC]['costo total (pb/año)'], 1),
+    sw_m=n(rb_[MC]['costo cambio de fondo (pb/año)'], 1), csw_k=n(rb_[FC]['costo swaps (pb/año)'], 2),
+    dv_k=n(rb_[FC]['desvío medio del objetivo (pp)'], 1), dv_mc=n(rb_[MC]['desvío medio del objetivo (pp)'], 1),
+    ct_mc=n(rb_[MC]['costo total (pb/año)'], 1),
+    var_sw=n(S['var_sw']), ruta=S['ruta_mayor'].replace('→', '$\\to$'),
+    ruta_x=n(S['ruta_mayor_monto']), tEA=n(S['timing12']['E→A'], 2), tAE=n(S['timing12']['A→E'], 2), tDA=n(S['timing12']['D→A'], 2),
+    tEAs=n(S['timing12_sim']['E→A'], 2), dur6=n(S['dur_e6_dic27'], 2), piso6=n(S['piso_e6'], 1),
+    dvcl27=n(S['dv01_clp_fg_dic27'], 1), dvu27=n(S['dv01_usd_fg_dic27'], 1), led27=n(S['uso_led_dic27']),
+    dvu0=n(S['dv01_usd0'], 0), dvc0=n(S['dv01_clp0'], 0), mtu0=n(S['mtm_usd0']), mtc0=n(S['mtm_clp0']),
+    dfe=n(S['dur_rfe_fis'], 1), die=n(S['dur_rfe_bm'], 1),
+    dafp=n(S['dur_rfl_afp'], 1), dmkt=n(S['dur_rfl_mkt'], 1), part0=n(S['part_afp_t0'], 1), stk0=n(S['stock_rfl_t0']),
+    pg_uf=n(S['part_afp_rol']['rfg_uf'], 1), pg_clp=n(S['part_afp_rol']['rfg_clp'], 1), pc_uf=n(S['part_afp_rol']['rfc_uf'], 1),
+    b_g=n(S['ar1_b']['RFG'], 2), b_c=n(S['ar1_b']['RFC'], 2), sd_g=n(S['ar1_sd']['RFG'], 3), sd_c=n(S['ar1_sd']['RFC'], 3),
+    am0=S['anios_muestra_emision'][0], am1=S['anios_muestra_emision'][1],
+    em27g=n(S['emision_dic27']['RFG']), em27c=n(S['emision_dic27']['RFC']), em50g=n(S['emision_dic50']['RFG']), em50c=n(S['emision_dic50']['RFC']),
+    dmk27=n(S['dur_mkt_dic27']['mercado RFG'], 1), dmk50=n(S['dur_mkt_dic50']['mercado RFG'], 1),
+    e15_27=n(e15_27, 1), e15_40=n(e15_40, 1), dur6_40=n(S['dur_lab_dic40']['E6'], 2), dur7_40=n(S['dur_lab_dic40']['E7'], 2),
+    adv6=S['anio_def_dv01']['E6'], adv7=S['anio_def_dv01']['E7'],
+    dvp6_50=n(S['dvc_e6']['dic-50']['DV01 piso'], 1), dvb6_50=n(S['dvc_e6']['dic-50']['DV01 bonos'], 1),
+    dvf6_40=n(S['dvc_e6']['dic-40']['déficit físico'], 1), dvf6_50=n(S['dvc_e6']['dic-50']['déficit físico'], 1),
+    dvn6_50=n(S['dvc_e6']['dic-50']['no cubierto'], 1), dvn6p_50=n(S['dvc_e6']['dic-50']['no cubierto p95'], 1),
+    dvft_50=n(S['dvc_tot']['dic-50']['déficit físico E6–E10'], 1), dvnt_50=n(S['dvc_tot']['dic-50']['no cubierto E6–E10'], 1),
+    cfiD=n(S['cfi_D'], 1), cfi0=n(S['cfi_t0'], 0), frase_dens=frase_dens,
+    thg=n(SE['theta'][0] * 100, 1).replace(',', '{,}'), thc=n(SE['theta'][1] * 100, 1).replace(',', '{,}'),
+    fu1=n(ES['1%']['RFL que no cupo (% del AUM)|dic-50'], 1), fu6=n(ES['6%']['RFL que no cupo (% del AUM)|dic-50'], 1),
+    ec27=n(SE['emision_calce']['dic-27']), ec50=n(SE['emision_calce']['dic-50']), ec75=n(SE['emision_calce']['dic-75']),
+    eb27=n(SE['emision_base']['dic-27']), eb50=n(SE['emision_base']['dic-50']), eb75=n(SE['emision_base']['dic-75']),
+    gc1=n(SE['crecimiento_calce']['2027–2050'] * 100, 1), gc2=n(SE['crecimiento_calce']['2050–2075'] * 100, 1), gc3=n(SE['crecimiento_calce']['2075–2100'] * 100, 1),
+    lede6_40=n(S['led_fg']['dic-40']['E6'], 2), lede6_50=n(S['led_fg']['dic-50']['E6'], 2),
+    tece6_50=n(S['led_techo']['dic-50']['E6'], 0), atece6=S['anio_techo_led']['E6'],
+    lede15_50=n(max(S['led_fg']['dic-50'][e_] for e_ in ['E1', 'E2', 'E3', 'E4', 'E5']), 2),
+    ledmfe_50=n(S['led_mf']['dic-50']['E'], 2), ledmfa_50=n(S['led_mf']['dic-50']['A'], 2),
+    satc=anio_p(ES['calce']['anio_saturacion']), pisc=anio_p(ES['calce']['anio_bajo_piso_e6']), ledc=anio_p(ES['calce']['anio_techo_e6']),
+    fu3=n(ES['3%']['RFL que no cupo (% del AUM)|dic-50'], 1), fuc=n(ES['calce']['RFL que no cupo (% del AUM)|dic-50'], 1),
+    **{f'd6{k_}': n(ES[g_]['duración E6 (años)|dic-50'], 2) for k_, g_ in zip('136c', ESC)},
+    **{f'swc{k_}': n(ES[g_]['DV01 swap CLP FFGG (US$ Mill./pb)|dic-50'], 0) for k_, g_ in zip('136c', ESC)},
+    **{f'le6{k_}': n(ES[g_]['LED E6 (% del fondo)|dic-50'], 2) for k_, g_ in zip('136c', ESC)},
+    **{f'dvf{k_}': n(ES[g_]['déficit DV01 físico E6–E10 (US$ Mill./pb)|dic-50'], 0) for k_, g_ in zip('136c', ESC)},
+    **{f'fwv{k_}': n(ES[g_]['forward UF vendido (% del AUM)|dic-50'], 1) for k_, g_ in zip('136c', ESC)},
+    **{f'fwr{k_}': n(ES[g_]['P&L forward UF (pb del AUM)|dic-50'], 0) for k_, g_ in zip('136c', ESC)},
+    **{f'af{k_}': n(ES[g_]['AUM FFGG (US$ Mill.)|dic-50'], 0) for k_, g_ in zip('136c', ESC)},
+    **{f'em{k_}': n(ES[g_]['emisión RFG + RFC (US$ Mill.)|dic-50'], 0) for k_, g_ in zip('136c', ESC)},
+    **{f'qfw30{k_}': n(q50('forward UF', 2030, g_)) for k_, g_ in zip('136c', ESC)},
+    **{f'cv{t_}': n(q50(t_, CV, 'calce')) for t_ in ['RFG', 'RFC', 'RVN', 'RVE', 'RFE', 'AA', 'IIF']},
+    cvfw=n(q50('forward UF', CV, 'calce')), cvnd=n(q50('NDF', CV, 'calce')), cvsp=n(q50('spot USD', CV, 'calce')),
+    pt0=n(pt0, 1), **{f'pt27{k_}': n(pty.loc['dic-27', (g_, 'RFL', 'p50')], 1) for k_, g_ in zip('136c', ESC)},
+    **{f'pt50{k_}': n(pty.loc['dic-50', (g_, 'RFL', 'p50')], 1) for k_, g_ in zip('136c', ESC)},
+    **{f'pt75{k_}': n(pty.loc['dic-75', (g_, 'RFL', 'p50')], 1) for k_, g_ in zip('136c', ESC)},
+    trmax1=' '.join(ptr.loc['dic-50', '1%'].idxmax()).replace('RFG', 'gobierno').replace('RFC', 'corporativo').replace('–', '--'),
+    trmax1v=n(ptr.loc['dic-50', '1%'].max(), 0),
+    trmaxc=' '.join(ptr.loc['dic-50', 'calce'].idxmax()).replace('RFG', 'gobierno').replace('RFC', 'corporativo').replace('–', '--'),
+    trmaxcv=n(ptr.loc['dic-50', 'calce'].max(), 0),
+    **{f'fs{j_}{i_[0]}': n(fas.loc[(f_, i_, 'calce'), 'p50']) for j_, f_ in enumerate(FSS) for i_ in ['NDF', 'spot USD']},
+    **{f'ds{c_[:3]}': n(abs(dsp.loc[BLQS[0], ('calce', c_)]), 0) for c_ in CMP},
+    **{f'dsl{c_[:3]}': n(abs(dsp.loc[BLQS[-1], ('calce', c_)]), 0) for c_ in CMP},
+    dsfn1=n(dsb.loc[BLQS[1], ('1%', 'compra/venta neta')]), dsfnc=n(dsb.loc[BLQS[1], ('calce', 'compra/venta neta')]),
+    dsre1=n(dsb.loc[BLQS[1], ('1%', 'rentabilidad')]), dsrec=n(dsb.loc[BLQS[1], ('calce', 'rentabilidad')]),
+    daconv=n(S['desc_rfl_conv']),
+    spt_fc=n(dg[FC]['compra spot neta de US$, total (US$ Mill./año, p50)']), spt_mc=n(dg[MC]['compra spot neta de US$, total (US$ Mill./año, p50)']),
+    cvrfg1=n(q50('RFG', CV, '1%')), cviif1=n(q50('IIF', CV, '1%')), cviifc=n(q50('IIF', CV, 'calce')),
+    **{f'qfw50{k_}': n(q50('forward UF', 2050, g_)) for k_, g_ in zip('136c', ESC)},
+    **{f'qnd50{k_}': n(q50('NDF', 2050, g_)) for k_, g_ in zip('136c', ESC)},
+    **{f'qsp50{k_}': n(q50('spot USD', 2050, g_)) for k_, g_ in zip('136c', ESC)},
+    **{f'qrve50{k_}': n(q50('RVE', 2050, g_)) for k_, g_ in zip('136c', ESC)},
+    **{f'qrfe50{k_}': n(q50('RFE', 2050, g_)) for k_, g_ in zip('136c', ESC)},
+    fwd27=n(S['fwd']['dic-27']['forward UF FFGG (US$ Mill.)']), fwdp27=n(S['fwd']['dic-27']['forward UF FFGG (% del AUM)'], 1),
+    fwd50=n(S['fwd']['dic-50']['forward UF FFGG (US$ Mill.)']), fwdp50=n(S['fwd']['dic-50']['forward UF FFGG (% del AUM)'], 1),
+    fwdm50=n(S['fwd']['dic-50']['forward UF MF (US$ Mill.)']), fwdmp50=n(S['fwd']['dic-50']['forward UF MF (% del AUM)'], 1),
+    fwpb_fc=n(S['fwd_pb'][FC], 0), fwpb_mc=n(S['fwd_pb'][MC], 0), ndpb_fc=n(S['ndf_pb'][FC], 0), ndpb_mc=n(S['ndf_pb'][MC], 0),
+    cfwd=n(float(par.loc['costo_fwd_uf_pb', 'valor']), 0),
+    frase_dvc6=(f"En la etapa 6 el déficit físico de DV01 aparece en {S['anio_def_dv01']['E6']} y es de {n(S['dvc_e6']['dic-50']['déficit físico'], 1)} millones por "
+                f"punto base en 2050, frente a un piso de {n(S['dvc_e6']['dic-50']['DV01 piso'], 1)} y bonos por {n(S['dvc_e6']['dic-50']['DV01 bonos'], 1)}; el swap en "
+                f"pesos lo cubre, y quedan sin cubrir {n(S['dvc_e6']['dic-50']['no cubierto'], 1)} millones en la mediana y "
+                f"{n(S['dvc_e6']['dic-50']['no cubierto p95'], 1)} en el percentil 95" if S['dvc_e6']['dic-50']['déficit físico'] > 0.05 else
+                f"Con el calce, el déficit físico de DV01 de la etapa 6 es esporádico: su mediana es positiva desde {S['anio_def_dv01']['E6']} y su máximo es de "
+                f"{n(dvc['E6']['déficit físico'].max(), 1)} millones por punto base en {fe(dvc['E6']['déficit físico'].idxmax())[5:]}, frente a un piso de "
+                f"{n(dvc.loc[dvc['E6']['déficit físico'].idxmax(), ('E6', 'DV01 piso')], 1)}; el swap en pesos lo cubre y la mediana del no cubierto es "
+                f"{n(dvc['E6']['no cubierto'].max(), 1)} en todos los diciembres" if S['anio_def_dv01']['E6'] else
+                f"Con el calce, los bonos de la etapa 6 cubren el piso del corredor en DV01 en la mediana de todos los diciembres: en 2050 el "
+                f"piso es de {n(S['dvc_e6']['dic-50']['DV01 piso'], 1)} millones por punto base y los bonos aportan {n(S['dvc_e6']['dic-50']['DV01 bonos'], 1)}"),
+    frase_fwd=('Como fracción del patrimonio es menor en los FFGG: los multifondos no alcanzan la cartera de sus afiliados por los límites '
+               'estructurales y mantienen más renta fija local en UF.' if S['fwd']['dic-50']['forward UF FFGG (% del AUM)'] < S['fwd']['dic-50']['forward UF MF (% del AUM)']
+               else 'Como fracción del patrimonio es mayor en los FFGG, que concentran la renta fija local en UF en las etapas de mayor edad.'),
+    cfw_k=n(rb_[FC]['costo forward UF (pb/año)'], 1), te_fcf=n(te[FC]['TE sin forwards UF (%, p50)'], 2),
+    frase_tefw='reducen' if te[FC]['TE sin forwards UF (%, p50)'] > te[FC]['TE total (%, p50)'] else 'aumentan',
+    frase_satc=(f"con el calce la participación máxima supera el 95\\% {anio_p(ES['calce']['anio_saturacion'])}" if ES['calce']['anio_saturacion']
+                else 'con el calce ninguna celda supera el 95\\%'),
+    sat1=anio_p(ES['1%']['anio_saturacion']), sat3=anio_p(ES['3%']['anio_saturacion']), sat6=anio_p(ES['6%']['anio_saturacion']),
+    pis1=anio_p(ES['1%']['anio_bajo_piso_e6']), pis3=anio_p(ES['3%']['anio_bajo_piso_e6']), pis6=anio_p(ES['6%']['anio_bajo_piso_e6']),
+    led1=anio_p(ES['1%']['anio_techo_e6']), led3=anio_p(ES['3%']['anio_techo_e6']), led6=anio_p(ES['6%']['anio_techo_e6']),
+    def6_30=n(S['deficit_e6']['dic-30'], 2), def6_40=n(S['deficit_e6']['dic-40'], 2), def6_50=n(S['deficit_e6']['dic-50'], 2),
+    def6p_40=n(S['deficit_e6_p95']['dic-40'], 2),
+    fu30=n(S['fuera_fg']['dic-30']), fu40=n(S['fuera_fg']['dic-40']), fu50=n(S['fuera_fg']['dic-50']),
+    fup40=n(S['fuera_fg_pct']['dic-40'], 1), fup50=n(S['fuera_fg_pct']['dic-50'], 1), fum40=n(S['fuera_mf']['dic-40']),
+    p10g27=n(S['part_fg_10y_dic27']['rfg_uf']), p10g40=n(S['part_fg_10y_dic40']['rfg_uf']), p10c40=n(S['part_fg_10y_dic40']['rfc_uf']),
+    p10m27=n(S['part_mf_10y_dic27']['rfg_uf']),
+    frase_sat=(f'desde {sat} la participación de los FFGG supera el 95\\% en al menos una combinación de curva y nodo' if sat
+               else 'la participación de los FFGG no supera el 95\\% en ninguna combinación de curva y nodo'),
+    dmf27=n(np.mean(list(S['dur_mf_dic27'].values())), 1), dmf40=n(np.mean(list(S['dur_mf_dic40'].values())), 1),
+    gp30=n(S['gpost_p95_dic30']), gr30=n(S['grec_p95_dic30']),
+    post_fc=n(dg[FC]['posteo (US$ Mill./año, p50)']), dev_fc=n(dg[FC]['devolución a caja (US$ Mill./año, p50)']),
+    venc_fc=n(dg[FC]['vencimiento cobrado (US$ Mill./año, p50)']), spot_fc=n(dg[FC]['compra spot neta de US$ (US$ Mill./año, p50)']),
+    vg50=n(dg[FC]['venta por garantía (US$ Mill./año, p50)']), vg95=n(dg[FC]['venta por garantía (US$ Mill./año, p95)']),
+    vgw=n(dg[FC]['venta por garantía, peor año (US$ Mill., p95)']), vg1=n(dg[FC]['de la venta: primer balde (%)']),
+    vgm50=n(dg[MC]['venta por garantía (US$ Mill./año, p50)']), vgm95=n(dg[MC]['venta por garantía (US$ Mill./año, p95)']),
+    plsu=n(dg[FC]['P&L swaps USD (US$ Mill./año, p5)']), plsc=n(dg[FC]['P&L swaps CLP (US$ Mill./año, p5)']), plndf=n(dg[FC]['P&L NDF (US$ Mill./año, p5)']),
+    ou=n(abs(S['dv_obj_dic26_usd']), 1), oc=n(abs(S['dv_obj_dic26_clp']), 1),
+    lado_u='paga' if S['dv_obj_dic26_usd'] < 0 else 'recibe', lado_c='paga' if S['dv_obj_dic26_clp'] < 0 else 'recibe',
+    frase_libro=('el libro receptor en dólares se cierra completo en el primer diciembre' if S['dv_obj_dic26_usd'] * S['dv01_usd0'] < 0
+                 else 'se cierra el exceso del libro en dólares' if abs(S['dv_obj_dic26_usd']) < abs(S['dv01_usd0'])
+                 else 'el libro en dólares se amplía con swaps nuevos'),
+    te_fc=n(te[FC]['TE total (%, p50)'], 2), te_fcu=n(te[FC]['TE sin swaps USD (%, p50)'], 2),
+    te_fcs=n(te[FC]['TE sin swaps (%, p50)'], 2), te_mc=n(te[MC]['TE total (%, p50)'], 2), te_mcs=n(te[MC]['TE sin swaps (%, p50)'], 2),
+    te_v=n(te[FC]['TE > máximo (% de etiquetas-mes)'], 1), te_vu=n(te[FC]['TE sin swaps USD > máximo (%)'], 1),
+    te_max=n(S['te_max'] * 100, 2), te_tr=n(S['te_max_tr'] * 100, 1), te6=n(S['te_lab']['E6'], 2), te7=n(S['te_lab']['E7'], 2),
+    te6s=n(S['te_lab_sin_usd']['E6'], 2), anio_tr0=S['anio_tr0'], e6a=n(S['e6_dur_antes'], 1), e6d=n(S['e6_dur_despues'], 1),
+    e6c=n(S['e6_dur_dic'], 1), te6tr=n(list(S['te6_comp'].values())[0], 2), te6dic=n(S['te6_comp']['diciembre'], 2),
+    te6r=n(S['te6_comp']['resto'], 2),
+    frase_tesw='reducen' if te[FC]['TE total (%, p50)'] < te[FC]['TE sin swaps (%, p50)'] else 'aumentan',
+    cob27=n(abs(S['cob_dif_dic27'])), cob28=n(abs(S['cob_dif_dic28'])),
+    nfneg=S['anio_nf_negativo'], a50k=n(S['aum_dic50'][FC]), a50m=n(S['aum_dic50'][MC]),
+    fm50=n(abs(S['fg_vs_mf_dic50']), 1),
+    nu_r=n(S['nu_retornos']), nu_p=n(S['nu_pcje']), mm=S['meses_muestra'], err=n(S['err_corr'], 2),
+    lam=n(S['lam'], 3), pirv=n(S['pi_rv'], 3), phi=n(S['phi'], 3), nfo=n(S['nf_obs']), hmf=n(S['h_mf'] * 100, 1),
+    ndf0=n(S['ndf_cob0']), naf=n(S['n_afiliados'] / 1e6, 2), pc_m=n(S['pcje_media'], 2), pc_s=n(S['pcje_sd'], 2),
+    sd_mf=n(S['desv_rv'][MC]), sd_mfs=n(S['desv_rv']['MF con costo sin cambio de fondo']), 
+    sd_k=n(S['desv_rv'][FC]), gam=n(float(par.loc['gamma_rebalanceo', 'valor']), 2),
+    zona=n(10 / 1e4 / float(par.loc['gamma_rebalanceo', 'valor']) * 100, 0), plazo=n(float(par.loc['plazo_swap_meses', 'valor'])),
+    shock=n(float(par.loc['shock_led_pb', 'valor'])), gsal=n(float(par.loc['g_emision', 'valor']) * 100, 0),
+    km=n(float(par.loc['madurez_max_anios', 'valor'])), csu=n(float(par.loc['costo_swap_pb_usd', 'valor']), 1), csc=n(float(par.loc['costo_swap_pb_clp', 'valor']), 1),
+    frase_cob='menos' if S['cob_dif_dic28'] < 0 else 'más', frase_cob27='menos' if S['cob_dif_dic27'] < 0 else 'más',
+    frase_fm50='mayor' if S['fg_vs_mf_dic50'] > 0 else 'menor',
+    frase_te='por debajo del' if te[FC]['TE total (%, p50)'] < S['te_max'] * 100 else 'por encima del',
+    frase_e6=('cumple' if S['dur_e6_dic27'] >= S['piso_e6'] - 0.005 else 'no alcanza'),
+    frase_tim_abs=('En la historia, quienes se cambian obtienen a doce meses un retorno relativo menor que la diferencia '
+                   'promedio entre fondos, en ambas direcciones' if S['timing12']['E→A'] < 0 and S['timing12']['A→E'] < 0
+                   else f"El timing histórico neto a doce meses es de {n(S['timing12']['E→A'], 2)} pp en E$\\to$A y "
+                        f"{n(S['timing12']['A→E'], 2)} pp en A$\\to$E"))
+
+tex = r'''\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs,threeparttable}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\definecolor{rojo}{HTML}{D03B3B}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage[round,authoryear]{natbib}
+\usepackage{setspace}
+\usepackage[hidelinks]{hyperref}
+\setstretch{1.12}
+\renewcommand{\abstractname}{Resumen}
+\renewcommand{\refname}{Referencias}
+\renewcommand{\figurename}{Figura}
+\renewcommand{\tablename}{Cuadro}
+\newtheorem{proposicion}{Proposición}
+\newtheorem{corolario}{Corolario}
+\renewcommand{\proofname}{Demostración}
+\newcommand{\fn}[1]{\footnotesize #1}
+\sloppy
+
+\title{\textbf{La oferta de bonos en la transición a Fondos Generacionales en Chile:\\ stock, duración, coberturas y derivados}}
+\author{}
+\date{Noviembre de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+La Ley 21.735 reemplaza los cinco multifondos del sistema de pensiones chileno por diez Fondos Generacionales con
+trayectoria de inversión predeterminada. Este trabajo estudia la transición con un modelo estocástico mensual que
+integra la demografía de los afiliados por cohorte, una cópula $t$ de los factores de mercado y de las curvas de tasas
+por nodo, una escalera de bonos locales por curva y año de vencimiento con un motor de emisiones, el cambio voluntario
+de fondo, un reportafoleo anual con costos de transacción, un programa lineal que asigna la renta fija local sujeto al
+stock y al corredor de duración, y la gestión de swaps, NDF y forwards de UF. El hilo conductor es la oferta de bonos
+locales. En la primera parte comparamos cuatro escenarios de emisión: crecimiento real de 1\%, 3\% y 6\% anual, y una
+emisión que mantiene la participación de las administradoras en el stock. Para conservarla, la emisión debería crecer
+__gc1__\% real anual hasta 2050 y __gc2__\% entre 2050 y 2075. Con crecimientos de 1\% a 6\%, la participación de
+los fondos supera el 95\% en alguna combinación de curva y nodo __sat1__, __sat3__ y __sat6__, respectivamente; en
+2050 las compras de renta fija local que no caben en el stock llegan al __fu1__\%, __fu3__\% y __fu6__\% del
+patrimonio, y se desplazan a instrumentos de intermediación financiera. La duración que el stock no ofrece se toma con
+swaps receptores en pesos, que con 1\% y 3\% llevan a la etapa 6 al límite de exposición a derivados. La oferta también mueve las
+coberturas: el nocional de forwards de UF sigue a la tenencia de bonos en UF. En la segunda parte comparamos los
+multifondos con los Fondos Generacionales bajo la emisión de calce, de modo que la diferencia no provenga de la
+escasez de bonos. La conversión exige un traspaso bruto de US\$ __conv_b__ millones, el reportafoleo con costos dentro
+de las bandas rota el __rot_k__\% del patrimonio al año (__rot_mc__\% en los multifondos) y los multifondos quedan a
+__dv_mc__ puntos porcentuales de la cartera de sus afiliados.
+\end{abstract}
+
+\section{Introducción}
+
+La reforma previsional de 2025 (Ley 21.735) sustituye los multifondos A--E por Fondos Generacionales: diez fondos
+asociados a ventanas quinquenales de nacimiento, cuya asignación estratégica transita desde activos de crecimiento
+hacia activos de protección a medida que la cohorte se acerca a la edad de pensión. El cambio tiene consecuencias de
+primer orden para el mercado de capitales local. El sistema administra cerca de US\$ __aum_t0__ millones, y su
+conversión, su reportafoleo periódico y la desaparición del cambio voluntario de fondo alteran la demanda por activos,
+por duración y por cobertura.
+
+La pregunta que organiza este trabajo es cuánto de esa demanda cabe en la oferta de bonos locales. Las etapas de
+mayor edad deben cumplir un corredor de duración, y la asignación estratégica concentra renta fija local en ellas,
+justo cuando el patrimonio del sistema crece más rápido que el stock de bonos. Si la emisión no acompaña, la compra que
+no cabe se desplaza a instrumentos de corto plazo, la duración que falta se reemplaza con swaps receptores en pesos y
+el límite de exposición a derivados termina por restringir. La emisión es, por lo tanto, el parámetro que decide
+cuándo se activa cada una de esas restricciones. Por eso el análisis se divide en dos partes:
+
+\begin{itemize}
+\item la primera compara cuatro escenarios de emisión de bonos de gobierno y corporativos, con los mismos mercados,
+la misma demografía y la misma semilla, y mide la saturación del stock, la duración, el riesgo de tasa, el límite de
+exposición a derivados y la distribución de los flujos anuales hacia cada clase de activo y hacia las coberturas;
+\item la segunda fija la emisión que mantiene la participación de las administradoras en el stock y compara los
+multifondos (contrafactual) con los Fondos Generacionales: conversión, patrimonio, reportafoleo, flujos, coberturas,
+derivados y tracking error.
+\end{itemize}
+
+El modelo integra seis bloques normalmente estudiados por separado:
+
+\begin{itemize}
+\item la demografía de los afiliados por cohorte, que determina aportes, pagos de pensión y herencias;
+\item un modelo multivariado de retornos y de curvas de tasas por nodo;
+\item la oferta de renta fija local, representada como una escalera de bonos por curva y año de vencimiento que
+envejece, se revaloriza y recibe emisiones;
+\item el cambio voluntario de fondo, modelado como una variable condicional en los retornos del mes anterior;
+\item la regla de reportafoleo de cada régimen y la asignación de la renta fija local con el stock como tope;
+\item los derivados como parte de la gestión: su resultado se liquida contra la caja del fondo.
+\end{itemize}
+
+La contribución es triple. En lo metodológico, se caracteriza explícitamente la regla de reportafoleo óptima con
+costos de transacción proporcionales dentro de bandas regulatorias y topes de grupo (Proposición~\ref{prop:reb}), y
+se propone una representación de la renta fija local que es exacta en cada cierre anual y lineal entre cierres, con
+una emisión que puede seguir una tendencia o calzar la demanda de los fondos. En lo sustantivo, se mide cuánto debería
+crecer la oferta de bonos para que la participación de los fondos en el stock no aumente, y qué ocurre con la
+duración, el riesgo de tasa y las coberturas cuando no lo hace. En lo empírico, se cuantifican la conversión, la
+saturación del stock, el déficit de duración de los fondos de mayor edad, las coberturas cambiaria y de inflación y el
+tracking error regulatorio.
+
+El trabajo se relaciona con tres literaturas. La primera estudia el comportamiento de los fondos de pensiones
+chilenos y el efecto de sus reasignaciones sobre los precios: \citet{RaddatzSchmukler2013} documentan el
+comportamiento gregario de las administradoras, \citet{OpazoRaddatzSchmukler2015} su sesgo hacia el corto plazo, y
+\citet{DaLarrainSialmTessada2018} el efecto desestabilizador de los cambios de fondo coordinados por asesorías
+masivas. La segunda estudia los fondos con fecha objetivo y su rebalanceo mecánico: \citet{ParkerSchoarSun2023}
+muestran que el rebalanceo contracíclico de estos fondos afecta la dinámica de precios, y
+\citet{MitchellUtkus2022} su efecto en la elección de cartera. La tercera es la teoría de la selección de cartera
+con costos de transacción, en la que \citet{Constantinides1986} y \citet{DavisNorman1990} caracterizan regiones sin
+transar y \citet{GarleanuPedersen2013} derivan reglas de ajuste parcial hacia un objetivo. La regla de este trabajo
+es la versión estática de un período con costos proporcionales y restricciones regulatorias, que puede resolverse
+en cada fecha para millones de combinaciones de fondo y escenario. Para la dependencia entre factores se usa la
+cópula $t$ \citep{DemartaMcNeil2005}.
+
+\section{Marco institucional}
+
+\paragraph{Multifondos.} Cada fondo A--E respeta los límites estructurales del régimen de inversión vigente:
+
+\begin{itemize}
+\item renta variable entre un mínimo y un máximo (80\% en A y 5\% en E como máximos);
+\item inversión en el extranjero, instrumentos estatales y activos alternativos acotados por fondo;
+\item un límite conjunto de inversión extranjera.
+\end{itemize}
+
+Los afiliados pueden cambiarse de fondo, con restricciones por edad para el fondo A.
+
+\paragraph{Fondos Generacionales.} El fondo de la ventana $[b_0,b_0+4]$, con $b_0=1987+5k$, se ubica en el
+trimestre de trayectoria
+\begin{equation}
+q_b(m)=\min\{\max\{1+\lfloor m/3\rfloor-4(b_0-1987),\,0\},\,161\},
+\end{equation}
+con $m$ los meses desde la conversión. Cada $q$ pertenece a una etapa E1--E10. El Anexo 1 del régimen de inversión
+fija bandas $[\underline b_k(q),\bar b_k(q)]$ por categoría y etapa, que se interpolan linealmente entre los inicios
+de etapa, y el Anexo 2 impone topes a los activos de crecimiento y alternativos. La asignación estratégica se define
+como la proyección euclidiana del punto medio de las bandas sobre el conjunto factible:
+\begin{equation}
+w^\star(q)=\arg\min_{w}\Big\lVert w-\frac{m(q)}{\mathbf 1^\top m(q)}\Big\rVert^2\ \ \text{s.a.}\ \
+\underline b(q)\le w\le \bar b(q),\ \mathbf 1^\top w=1,\ \sum_{k\in\mathcal C}w_k\le T^A(q),\ w_{AA}\le T^E(q).
+\end{equation}
+
+Además rigen tres conjuntos de reglas:
+
+\begin{itemize}
+\item un corredor de duración para la renta fija local de las etapas 6 a 10;
+\item una cobertura de referencia del índice por categoría $H_{m,q,k}$ y una cobertura mínima de la deuda en moneda
+extranjera $L_{m,q}$, ambas con tramos transitorios;
+\item un límite de exposición en derivados (LED) como fracción del valor del fondo ante un shock de tasa.
+\end{itemize}
+
+\section{Modelo}
+
+\subsection{Demografía}
+
+El estado demográfico se lleva por cohorte de nacimiento $c$ y sexo $s$ en cada trayectoria. Las variables son los
+no pensionados $N_{c,s}$, los pensionados en retiro programado $N^{RP}_{c,s}$ y los saldos.
+
+\paragraph{Mortalidad.} La mortalidad proyectada es
+\begin{equation}
+q_{x,Y}=q_{x,2020}\prod_{y=2021}^{Y}(1-AA_{x,y}),
+\end{equation}
+con tablas distintas para afiliados y pensionados, y un shock agregado anual $\varepsilon_Y\sim N(0,\sigma^2)$
+acumulado que escala $q$ por $e^{\sum\varepsilon}$.
+
+\paragraph{Pensión.} Ocurre a la edad legal, en el mes de cumpleaños según la distribución observada del mes de
+nacimiento, con un hazard constante para quienes la superan. Una fracción $\pi^{RV}$ del saldo se traspasa a renta
+vitalicia.
+
+\paragraph{Ingresos.} Son binomial negativa con media
+$\mu_m=I\,\mathcal I_Y/\mathcal I_{2026}/12$, donde $\mathcal I_Y=\sum_ap(a)B_{Y-a}+M_Y$ pondera los nacimientos
+rezagados por la distribución de la edad de ingreso y suma la migración neta.
+
+\paragraph{Aportes y pagos.} Los aportes son
+$\phi\,N\,\delta_x\,\bar y_x\,UF_t(1+g)^{m/12}(\tau+\text{CCI}_t)$, con perfiles de densidad $\delta_x$ y
+remuneración $\bar y_x$ por edad y sexo. El pago de retiro programado es $\lambda B^{RP}/(12\ddot a_x)$.
+
+\subsection{Mercados}
+
+Sea $X_t$ el vector mensual de los factores: retornos de la renta variable nacional y extranjera, de la renta fija
+extranjera por segmento, de los alternativos y de los IIF; variaciones en puntos base de cinco curvas (gobierno en
+UF, gobierno en pesos, corporativa en UF, swap en pesos y swap en dólares) en los nodos $k\in\{2,5,8,10\}$ años; y
+variaciones del dólar y de la UF. Su distribución conjunta es $F(x)=C_{\nu,R}(\hat F_1(x_1),\dots,\hat F_d(x_d))$, con
+marginales empíricas $\hat F_j$, cópula $t$ de correlación $R_{ij}=\sin(\pi\hat\tau_{ij}/2)$ y $\nu$ estimado por
+verosimilitud perfilada. La muestra es de __mm__ meses y $\hat\nu=__nu_r__$. Los niveles se acumulan en cada
+trayectoria: $y_{r,k,t}=y_{r,k,t-1}+\Delta y_{r,k,t}/100$.
+
+\paragraph{Clases agregadas.} La renta variable, los alternativos y los IIF rinden el retorno de su índice, más el
+tipo de cambio en las clases en dólares: $R=r+(1-h)fx+r\,fx$, con $h$ la fracción cubierta. La renta fija extranjera
+física corrige el retorno de su índice por la diferencia de duración,
+$r=r^{ind}-(D^{fis}-D^{ind})\,\Delta y^{USD}_{n(D^{fis})}\cdot10^{-4}$. En el caso base la administradora no toma en
+renta fija extranjera más duración que su índice: desde el $t_0$, $D^{fis}=D^{ind}$, de modo que el DV01 físico en
+dólares coincide con el del benchmark y el libro de swaps en dólares solo cuadra el residuo de pesos fuera del
+objetivo.
+
+\subsection{Renta fija local: escalera de bonos y emisiones}\label{sec:esc}
+
+\paragraph{Escalera.} Los bonos de gobierno y corporativos se agrupan por rol de curva $r$ (gobierno UF, gobierno
+pesos, corporativo UF) y año de vencimiento: el peldaño $(r,k)$ reúne los bonos que vencen $k-1$ años después del año
+en curso, con $k=1,\dots,__km__$. Cada peldaño tiene nominal de mercado $N_{r,k}$ (en UF o en pesos) y un cronograma
+mensual de flujos por unidad de nominal, $f_{r,k,j}=\sum_iN_if_{i,j}/N_{r,k}$, agregado desde la tabla de desarrollo
+de cada bono. La tenencia de un fondo se mide en nominal, $h_{r,k}$, y vale $h\,P\,u$, con $u$ la UF en los roles en UF.
+
+\paragraph{Precio.} Con $y_r(D)$ la curva interpolada linealmente entre nodos en la duración del peldaño, en cada
+cierre anual el peldaño se revaloriza exactamente:
+\begin{equation}
+P=\sum_jf_j(1+y)^{-\tau_j},\qquad D=\frac1P\sum_j\tau_jf_j(1+y)^{-\tau_j-1},\qquad
+C=\frac1P\sum_j\tau_j(\tau_j+1)f_j(1+y)^{-\tau_j-2}.
+\end{equation}
+Entre cierres, el precio evoluciona con la variación de un solo nodo, el de su duración: $n(D)$ es 2 años si $D<2$,
+5 si $D<5$, 8 si $D<8$ y 10 en el resto. Así,
+\begin{equation}\label{eq:precio}
+P_t=P_{t-1}\Big[(1+y)^{1/12}-D\,\delta_t+\tfrac12C\,\delta_t^2\Big]-f_t,\qquad
+\delta_t=\big(\Delta y_{r,n(D),t}+\rho_t\big)\cdot10^{-4},
+\end{equation}
+donde $\rho_t=100\,[y_r(D_t)-y_r(D)]$ es el deslizamiento por la curva y $D_t=(D-1/12)\,P_{t-1}/(P_{t-1}-f_t)$ la
+duración del mes siguiente. El cupón y el pago de capital $f_t\,u_t$ van a la caja del fondo; la tabla de desarrollo los trae separados, de modo
+que se llevan también por separado. En diciembre la escalera baja
+un peldaño, entran las emisiones del año y se revaloriza con la fórmula exacta. La diferencia con \eqref{eq:precio},
+que proviene de asignar el DV01 a un solo nodo mientras el nivel se interpola entre dos, se reconoce en ese mes.
+
+\paragraph{Motor de emisiones.} Sea $E_{c,j,s}$ el monto real emitido en el año $s$ por el tipo de activo
+$c\in\{\text{gobierno},\text{corporativo}\}$ en el tramo $j$ de los índices, definido por el plazo al vencimiento.
+Lo medimos como el aumento del stock total del tramo en el año, en UF,
+$E_{c,j,s}=\max(\text{stock}_{c,j,s}-\text{stock}_{c,j,s-1},0)$, y estimamos
+$\ln E_{c,j,s}=a_{c,j}+b_{c,j}\ln E_{c,j,s-1}+\varepsilon_{c,j,s}$ en los años con monto positivo. En la simulación,
+cada trayectoria genera una tendencia con un desvío estacionario,
+\begin{equation}
+E_{c,j,Y}=E_{0,c,j}\,(1+g)^{t}\,e^{d_{c,j,t}},\qquad d_{c,j,t}=b_{c,j}\,d_{c,j,t-1}+\varepsilon_{c,j,t},
+\end{equation}
+con $g$ el crecimiento real de la emisión, $\varepsilon$ el vector de residuos de un mismo año remuestreado y $E_0$ el
+promedio de los tres últimos años. Expresar $E$ en UF agrega la inflación. Dentro de cada tipo y tramo, el monto se
+reparte a prorrata de los bonos emitidos en un año $s$ sorteado de la muestra, medidos por el aumento del stock de
+cada instrumento entre diciembres, en el peldaño $k=\text{año}(\text{venc})-s$ y con su tabla corrida $Y-s$ años.
+
+\paragraph{Emisión de calce.} En el escenario de calce, la emisión de cada tipo $c$ en el diciembre $Y$ es la que
+deja el stock en la demanda de los fondos dividida por su participación inicial $\theta_c$:
+\begin{equation}\label{eq:calce}
+E_{c,Y}=\max\Big(\frac{\text{Dem}_{c,Y}}{\theta_c}-\text{stock vivo}_{c,Y},\;0\Big)\Big/u_Y,\qquad
+\text{Dem}_{c,Y}=\sum_\ell A_{\ell,Y}\,w^\star_{\ell,c},
+\end{equation}
+con la demanda igual al objetivo de los Fondos Generacionales con costo (antes de la conversión, el de los
+multifondos), el stock vivo valorizado antes de la emisión y sin el peldaño que vence, y $u_Y$ la UF. El monto se
+reparte por tramo según $E_0$ y, dentro del tramo, como en los demás escenarios, sin el desvío AR(1).
+
+\paragraph{Cuotas de fondos de inversión.} La posición CFI de la renta fija corporativa no es un bono de la escalera:
+no se compra ni se vende, cuenta en la renta fija corporativa para los pesos, la duración y el DV01, y su valor sigue
+$V_t=V_{t-1}(1-D\,\Delta y_t\cdot10^{-4})\,\text{UF}_t/\text{UF}_{t-1}$, con $D=__cfiD__$ años y $\Delta y$ la
+variación del nodo de su curva. En el reportafoleo, el objetivo corporativo de la escalera es el objetivo corporativo
+menos la posición CFI.
+
+\subsection{Derivados}
+
+\paragraph{Cobertura cambiaria.} Un NDF de nominal $N$ dólares y sentido $\sigma\in\{-1,1\}$ ($-1$ si vende dólares)
+gana en pesos $\sigma\,r^{tc}_t\,N\,tc_{t-1}$. El fondo mantiene un nominal igual a la cobertura objetivo $h$ por su
+exposición, renovado cada mes. En los multifondos, $h$ es la razón observada; en los FFGG, la cobertura de referencia,
+con el mínimo de la letra D en la deuda extranjera. La cartera física no se cubre: toda compra neta de renta
+extranjera que viene de flujos es una compra spot de dólares.
+
+\paragraph{Cobertura de inflación.} Cada fondo vende UF a plazo por toda su renta fija local en UF: los peldaños de
+gobierno y corporativos en UF y la posición CFI. En cada reportafoleo el nocional se fija en
+\begin{equation}\label{eq:fwd}
+X=\frac{1}{u}\Big(\sum_{s\in\mathcal U}x_s+V^{CFI}\Big)
+\end{equation}
+unidades de fomento, con $\mathcal U$ los peldaños en UF, y se renueva cada mes, de modo que
+$\text{P\&L}_t=-X\,(u_t-u_{t-1})$. Igual que en los NDF, el precio forward se iguala al spot: se omiten los puntos
+forward, que en la práctica incorporan la compensación inflacionaria implícita en la diferencia entre las tasas en
+pesos y en UF. El resultado mide, entonces, el reajuste que la cobertura entrega. Renovar la cobertura cuesta __cfwd__
+punto base mensual del nocional; no cuenta en el límite de exposición a derivados ni postea garantía.
+
+\paragraph{Swaps.} Un swap de nominal $N$, sensibilidad $\delta$ por unidad de nominal y punto base, y sentido
+$\sigma=-1$ gana $\sigma\,\delta\,N\,\Delta y_t\,tc_t$, con $\Delta y_t$ la variación en puntos base del nodo de su
+duración en la curva swap de su moneda. Así, $\text{P\&L}=-\sum_k\text{DV01}_k\Delta y_{k,t}$. En cada diciembre los
+swaps cuadran el DV01 total por moneda frente al benchmark:
+\begin{equation}\label{eq:enganche}
+\text{DV01}^{obj}=A\sum_kb_kD^{bm}_k-\text{DV01}^{fis},
+\end{equation}
+sobre la renta fija extranjera en dólares y sobre la local en pesos, con $\text{DV01}^{fis}=\sum_sx_sD_s\cdot10^{-4}$
+en la escalera. La duración de referencia de la renta fija local es la del stock de mercado en los multifondos y en las
+etapas 1 a 5, y el centro del corredor en las etapas 6 a 10. Si el objetivo es menor que el libro vigente, se cierra la
+fracción $1-|\text{DV01}^{obj}|/|\text{DV01}|$, y si cambia de signo, todo el libro. Lo que falta se abre en el nodo de
+cinco años. El valor de mercado evoluciona como
+\begin{equation}
+\text{MtM}_t=\big(\text{MtM}_{t-1}+\text{P\&L}_t\big)\Big(1-\frac1M\Big),
+\end{equation}
+donde $1/M$ es la fracción que vence cada mes ($M=__plazo__$). En los FFGG y en los multifondos rige el límite de
+exposición a derivados, $\text{EME}/A_g\le\text{LED}_g$, con $\text{LED}_g$ igual a 3\% en las etapas 1 a 5, 2,5\% en
+las etapas 6 a 10, 3\% en los fondos A y B, 2,5\% en el C y 2\% en el D y el E. La EME excluye las coberturas de moneda
+exigidas, de modo que solo cuentan los swaps; se aproxima con un shock paralelo de $\Delta$ puntos base en cada
+curva, sin neteo entre monedas, y el swap en dólares tiene prioridad:
+$|\text{DV01}^{USD}|\,tc\le\text{LED}_gA_g/\Delta$ y $|\text{DV01}^{CLP}|\le\text{LED}_gA_g/\Delta-|\text{DV01}^{USD}|\,tc$,
+con $\Delta=__shock__$ puntos base. Transar swaps cuesta __csu__ pb de DV01 en dólares y __csc__ en pesos.
+
+\paragraph{Garantía.} Solo los swaps en dólares postean garantía: $g_{USD}=\max(-\text{MtM}_{USD},0)$ y
+$g_{CLP}=0$. El patrimonio es
+\begin{equation}\label{eq:nav}
+A=\sum_ka_k+\sum_sh_sP_su_s+V^{CFI}+\text{caja}+\text{MtM}_{CLP}+(g_{USD}+\text{MtM}_{USD})\,tc ,
+\end{equation}
+de modo que la garantía posteada neta del valor negativo en dólares vale cero y el valor positivo cuenta, pero no es
+utilizable. El valor de los swaps en pesos se lleva en el patrimonio con su signo y llega a la caja cuando vence o se
+cierra. El aumento de garantía se financia vendiendo activos según una regla de liquidación que se describe en el
+Apéndice~\ref{app:gar}; como la renta fija extranjera se alinea en DV01 con su índice, el libro en dólares es
+residual y ese canal es de segundo orden.
+
+\paragraph{Tracking error.} Siguiendo el régimen de inversión, la diferencia mensual de retorno real es
+$d_t=(r_t-r^{cr}_t)/(1+\pi_t)$ y
+\begin{equation}
+TE_m=\sigma\big(d_t\big)_{t\in[m-36,m-1]},\qquad \overline{TE}_m=\Big(\tfrac{1}{36}\textstyle\sum_{t=m-36}^{m-1}(TE^{\max}_t)^2\Big)^{1/2},
+\end{equation}
+con $TE^{\max}_t$ igual a __te_tr__\% mensual en el período transitorio y __te_max__\% después. La cartera de
+referencia de un FFGG es $w^\star(q)$ con la cobertura de referencia, la renta fija extranjera con la duración de su
+índice y la local con un índice de duración $D^{bm}$:
+$r=(1+y_r(D))^{1/12}-1-D\delta+\tfrac12D(D+1)\delta^2$, con $\delta=\Delta y_{r,n(D)}\cdot10^{-4}$, más la UF en los roles en
+UF. No tiene swaps ni forwards. Para los multifondos es su objetivo de reportafoleo.
+
+\subsection{Cambio de fondo}
+
+Sea $\text{pcje}_t$ el porcentaje del patrimonio de origen que se traspasa en el mes. Si es positivo, sale de D y E
+hacia A, B y C; si es negativo, el sentido se invierte. La terna $(\text{pcje}_t,r^A_{t-1},r^E_{t-1})$ sigue una
+cópula $t$ ($\hat\nu=__nu_p__$), y en la simulación se muestrea
+\begin{equation}
+z_1\mid z_2\sim t_{\nu+2}\Big(\Sigma_{12}\Sigma_{22}^{-1}z_2,\ \tfrac{\nu+z_2^\top\Sigma_{22}^{-1}z_2}{\nu+2}\,\Sigma_{1|2}\Big),
+\qquad z_2=t_\nu^{-1}\big(\hat F(r^A_{t-1}),\hat F(r^E_{t-1})\big),
+\end{equation}
+con los retornos simulados de los fondos. Cada saldo de origen se reduce en $|\text{pcje}_t|$\%, y el monto se
+distribuye entre los destinos según su patrimonio:
+\begin{equation}
+S_{o\to d,t}=|\text{pcje}_t|\,A_{o,t}\,\frac{A_{d,t}}{\sum_{d'\in\mathcal D}A_{d',t}} .
+\end{equation}
+
+\subsection{Reportafoleo}
+
+Sea $\tilde w$ la cartera después de la deriva, $t$ el objetivo, $c_k$ el costo proporcional de transar la categoría
+$k$ y $\gamma>0$ la aversión a desviarse del objetivo. En cada diciembre, el reportafoleo resuelve
+\begin{equation}\label{eq:reb}
+\min_{w}\ \frac{\gamma}{2}\lVert w-t\rVert^2+\sum_k c_k\lvert w_k-\tilde w_k\rvert\quad\text{s.a.}\quad \underline b\le w\le\bar b,\ \ \mathbf 1^\top w=1,\ \ Gw\le g .
+\end{equation}
+
+\begin{proposicion}\label{prop:reb}
+El problema \eqref{eq:reb} tiene solución única. Existen multiplicadores $\nu\in\mathbb R$ y $\lambda\ge0$ tales que,
+con $a_k=t_k-(\nu+(G^\top\lambda)_k)/\gamma$ y $z_k=c_k/\gamma$,
+\begin{equation}
+w_k=\Pi_{[\underline b_k,\bar b_k]}\big(S_{z_k}(a_k;\tilde w_k)\big),\qquad
+S_z(a;\tilde w)=\begin{cases}a-z & a>\tilde w+z,\\ \tilde w & |a-\tilde w|\le z,\\ a+z & a<\tilde w-z,\end{cases}
+\end{equation}
+donde $\nu$ satisface $\mathbf 1^\top w=1$ y $\lambda$ la holgura complementaria de $Gw\le g$.
+\end{proposicion}
+
+\begin{corolario}
+Si las restricciones de grupo no están activas y $\nu=0$, la categoría $k$ no se transa cuando
+$|t_k-\tilde w_k|\le c_k/\gamma$. Cuando se transa, se lleva hasta la frontera de esa zona, nunca hasta el objetivo.
+Cuando $\gamma\to\infty$ la solución converge a la proyección de $t$ sobre el conjunto factible; si $t$ es factible,
+converge a $t$.
+\end{corolario}
+
+La función $\nu\mapsto\mathbf 1^\top w(\nu)$ es continua y no creciente, así que $\nu$ se obtiene por bisección.
+Cada $\lambda_r$ se obtiene por bisección coordinada sobre su grupo. La solución es exacta y vectorizable sobre fondos
+y trayectorias. Con $\gamma=__gam__$, un costo de 10 puntos base deja una zona sin transar de $\pm__zona__$ puntos
+porcentuales.
+
+Los dos regímenes pagan costos de transacción y se diferencian en el objetivo y las restricciones:
+
+\begin{itemize}
+\item \textbf{FFGG:} $t=w^\star(q)$, con las bandas del Anexo 1, el tope de crecimiento como restricción de grupo y el
+tope de alternativos en $\bar b_{AA}$. Los costos se descuentan del fondo.
+\item \textbf{Multifondos (contrafactual):} desde el primer diciembre tras la conversión, el objetivo es la
+cartera FFGG de sus propios afiliados,
+\begin{equation}
+w^{bm}_f=\frac{\sum_bB_{b,f}\,w^\star(q_b)}{A_f},
+\end{equation}
+con los límites estructurales como cajas (estatales y alternativos) y grupos (renta variable mínima y máxima,
+extranjero). Así, ambos regímenes comparten la asignación estratégica, y las diferencias provienen solo de la
+estructura de fondos, los límites y el cambio de fondo.
+\end{itemize}
+
+\subsection{Asignación de la renta fija local}\label{sec:lp}
+
+El reportafoleo fija los montos $T_{g,c}$ de renta fija de gobierno y corporativa de cada fondo. En los FFGG, la
+asignación por peldaño resuelve, para los diez fondos a la vez,
+\begin{align}
+\min\ &\sum_{g,s}c_s(b_{g,s}+q_{g,s})+M\sum_{g,c}f_{g,c}+\kappa\sum_g(s_g+e_g)+\epsilon\sum_g(d_g+o_g)\\
+\text{s.a.}\ &\textstyle\sum_{s\in c}(b-q)_{g,s}+f_{g,c}=T_{g,c}-\sum_{s\in c}x_{g,s},\qquad \sum_g(b-q)_{g,s}\le\max\big(\bar N_s-\sum_gx_{g,s},0\big),\\
+&\textstyle \underline D_gT_g\le\sum_sD_s(x+b-q)_{g,s}+s_g,\qquad \sum_sD_s(x+b-q)_{g,s}-e_g\le\overline D_gT_g,\\
+&\textstyle \sum_sD_s(x+b-q)_{g,s}+d_g-o_g=D^\star_gT_g,\qquad 0\le q_{g,s}\le x_{g,s},\ \ b_{g,s}\ge0 .
+\end{align}
+
+Los elementos del programa son:
+
+\begin{itemize}
+\item $x_{g,s}$ es la tenencia en valor, $b$ y $q$ las compras y ventas, y $\bar N_s$ el valor de mercado del stock;
+\item $f$ es la compra que no cabe en el stock, que queda en IIF;
+\item $[\underline D_g,\overline D_g]$ es el corredor (solo E6--E10) y $D^\star_g$ su centro, o la duración de mercado
+en E1--E5;
+\item $\kappa$ es grande, de modo que el corredor es casi duro, y $\epsilon$ supera el costo de transar por año de
+desvío, de modo que la cartera se acerca a la duración preferida cuando el stock lo permite.
+\end{itemize}
+
+Los multifondos compran a prorrata del stock libre de cada categoría y venden a prorrata de su tenencia. La
+duración que no se alcanza con el stock entra en el enganche \eqref{eq:enganche}.
+
+\subsection{Algoritmo}
+
+Cada mes se aplican en orden los pasos siguientes:
+
+\begin{enumerate}
+\item demografía: muertes, pensiones, primas, ingresos, aportes, CRP y pagos;
+\item cambio de fondo (multifondos);
+\item prorrateo del flujo neto antes de los retornos: aportes, pagos, primas, herencias, traspasos y la caja del mes
+anterior se reparten a prorrata de cada categoría; en la renta fija local, las compras van a prorrata del stock libre
+y las ventas a prorrata de la tenencia;
+\item retornos de las clases agregadas, precio de la escalera \eqref{eq:precio}, cupones y amortizaciones a caja, y
+resultado de los NDF y de los forwards de UF a caja;
+\item swaps: resultado, garantía y vencimientos;
+\item en diciembre, envejecimiento de la escalera, emisiones y revalorización exacta;
+\item retorno del fondo, $r=A_{fin}/(A_{ini}+X)-1$ con $A$ de \eqref{eq:nav}, aplicado a los saldos por cohorte;
+\item en diciembre, reportafoleo, asignación de la renta fija local y enganche de swaps.
+\end{enumerate}
+
+Los FFGG se llevan por etiqueta. Cuando una ventana de nacimiento cambia de etapa, su parte de cada componente de la
+cartera se traslada en especie con $P_{ab}=T_{ab}/\sum_{b'}T_{ab'}$ y
+$T_{ab}=\sum_cB_c\mathbb 1[\ell_{m-1}(c)=a]\mathbb 1[\ell_m(c)=b]$; la garantía que sobra por compensación de valores
+de mercado vuelve a caja. La compra neta de cada categoría se descompone en el flujo neto prorrateado, el cambio de
+fondo, el reportafoleo y la venta para postear garantía.
+
+\section{Datos y calibración}
+
+\paragraph{Insumos.} El modelo usa las siguientes tablas:
+
+\begin{itemize}
+\item la población de afiliados por persona, con fondo, estado, sexo, remuneración, saldo y fecha de nacimiento, que
+suma __naf__ millones de personas;
+\item la cartera por fondo: la renta fija local por instrumento, con duración y curva, y las demás clases agregadas;
+\item el stock en circulación de cada bono local a cada diciembre desde __am0__ y su tabla de desarrollo, y el stock
+total por tipo de activo y tramo de los índices;
+\item las curvas de tasas por plazo;
+\item los libros de swaps y forwards por contrato (moneda, nominal, sensibilidad, tipo de cambio, valor de mercado
+y sentido);
+\item el patrimonio y el flujo neto mensual de cada multifondo, la serie de cambios de fondo y los pagos de pensión;
+\item índices de mercado por categoría, con su duración.
+\end{itemize}
+
+\paragraph{Escalera inicial.} El stock vigente de bonos de gobierno y corporativos vale US\$ __stk0__ millones y las
+administradoras poseen el __part0__\% (Cuadro~\ref{tab:esc}). Su cartera es más larga que el mercado: __dafp__ años frente a
+__dmkt__. La cobertura cambiaria con NDF es US\$ __ndf0__ millones, el __hmf__\% de la exposición en renta variable y
+renta fija extranjeras. El libro de swaps recibe tasa fija por __dvu0__ millones de dólares por punto base en dólares y
+__dvc0__ en pesos. La renta fija extranjera física tiene __dfe__ años de duración, frente a __die__ de su índice; en
+la simulación se alinea con el índice, así que el libro receptor en dólares del $t_0$ se cierra en el primer
+diciembre.
+
+\begin{table}[htbp]\centering\small
+\caption{Escalera de bonos al inicio por curva (US\$ millones; duración en años)}\label{tab:esc}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrr}\toprule
+Curva & Stock & AFP & Participación (\%) & Duración mercado & Duración AFP & Instrumentos\\\midrule
+__t_esc__
+\bottomrule\end{tabular}}\end{table}
+
+\paragraph{Emisiones.} El Cuadro~\ref{tab:ar1} reporta el AR(1) del logaritmo del monto real emitido por tipo y
+tramo en __am0__--__am1__. La persistencia media es baja ($b$ de __b_g__ en gobierno y __b_c__ en corporativos) y los
+residuos son grandes (desviación media de __sd_g__ y __sd_c__): por eso el desvío se modela estacionario en torno a la
+tendencia y no como un paseo aleatorio. La posición CFI suma US\$ __cfi0__ millones al $t_0$.
+
+\begin{table}[htbp]\centering\small
+\caption{AR(1) del logaritmo del monto real emitido por año, por tipo de activo y tramo}\label{tab:ar1}
+\begin{tabular}{llrrrr}\toprule
+Tipo & Tramo & $a$ & $b$ & $\sigma(\varepsilon)$ & $E_0$ (US\$ mill.)\\\midrule
+__t_ar1__
+\bottomrule\end{tabular}\end{table}
+
+\paragraph{Calibración.} Tres parámetros se calibran:
+
+\begin{itemize}
+\item $\lambda=__lam__$ iguala el pago de retiro programado observado;
+\item $\pi^{RV}=__pirv__$ iguala las primas de renta vitalicia;
+\item $\phi=__phi__$ iguala el flujo neto del sistema de los últimos doce meses (US\$ __nfo__ millones mensuales).
+\end{itemize}
+
+\paragraph{Validación.} La cópula de retornos reproduce las medias, volatilidades y percentiles extremos de los
+factores. El error máximo de correlación es __err__. El Cuadro~\ref{tab:pcje} valida la cópula del cambio de fondo
+por quintil del diferencial de retornos. Sin shocks, la revalorización exacta de diciembre difiere de la
+aproximación mensual en menos de dos puntos base del valor del stock.
+
+\begin{table}[htbp]\centering\small
+\caption{Cambio de fondo por quintil de $r^A_{t-1}-r^E_{t-1}$: observado y simulado (\%)}\label{tab:pcje}
+\begin{tabular}{lrrrrrr}\toprule
+& \multicolumn{2}{c}{Media} & \multicolumn{2}{c}{Percentil 10} & \multicolumn{2}{c}{Percentil 90}\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Quintil & Obs. & Sim. & Obs. & Sim. & Obs. & Sim.\\\midrule
+__t_vp__
+\bottomrule\end{tabular}\end{table}
+
+\section{Parte I. La oferta de bonos como restricción}\label{sec:p1}
+
+Los resultados corresponden a __n__ trayectorias. Los montos están en millones de dólares reales de noviembre de
+2026 y los DV01 en millones de dólares por punto base. Esta parte reporta los Fondos Generacionales con costo bajo
+cuatro escenarios de emisión de bonos de gobierno y corporativos, con la misma demografía, los mismos mercados y la
+misma semilla:
+
+\begin{itemize}
+\item \textbf{1\%, 3\% y 6\%:} el monto emitido sigue la tendencia $E_0(1+g)^t$ con el desvío AR(1) de cada tipo y
+tramo;
+\item \textbf{calce:} el monto es el de la ecuación \eqref{eq:calce}, que mantiene la participación de las
+administradoras del $t_0$ ($\theta=__thg__\%$ en gobierno y $__thc__\%$ en corporativos).
+\end{itemize}
+
+\subsection{Cuánto debería emitirse}
+
+La emisión que mantiene la participación de los fondos pasa de US\$ __ec27__ millones en 2027 a __ec50__ en 2050 y
+__ec75__ en 2075, frente a __eb27__, __eb50__ y __eb75__ con un crecimiento de 3\% real. Su crecimiento real anual es
+__gc1__\% en 2027--2050, __gc2__\% en 2050--2075 y __gc3__\% en 2075--2100. La oferta debería crecer mucho más rápido
+que cualquiera de los escenarios de tendencia mientras el sistema acumula patrimonio, y más lento después, cuando la
+desacumulación frena la demanda. En 2050 la emisión anual mediana es de US\$ __em1__ millones con 1\%, __em3__ con
+3\%, __em6__ con 6\% y __emc__ con el calce (Figura~\ref{fig:esc}).
+
+\subsection{Stock, duración y riesgo de tasa}
+
+La participación de los FFGG supera el 95\% en alguna combinación de curva y nodo __sat1__ con 1\%, __sat3__ con
+3\% y __sat6__ con 6\%; __frase_satc__. Lo que cambia entre escenarios es cuánto de la demanda queda fuera: en 2050,
+el __fu1__\% del patrimonio con 1\%, el __fu3__\% con 3\%, el __fu6__\% con 6\% y el __fuc__\% con el calce
+(Cuadro~\ref{tab:esce}). Con 6\% real durante 74 años la emisión anual se multiplica por $1{,}06^{74}\approx75$: es una
+cota superior, útil para ver cuánto debe crecer la oferta para que la restricción de stock deje de operar.
+
+El stock decide también la duración. La etapa 6 queda bajo el piso del corredor __pis1__, __pis3__, __pis6__ y
+__pisc__ en los cuatro escenarios; en 2050 su duración física es de __d61__, __d63__, __d66__ y __d6c__ años. El
+corredor rige sobre la duración implícita en los índices de la asignación estratégica, de modo que su exigencia en
+riesgo de tasa es un DV01 mínimo,
+\begin{equation}\label{eq:dvpiso}
+\text{DV01}^{piso}_\ell=A_\ell\,(b_{\ell,RFG}+b_{\ell,RFC})\,D^{min}_\ell\cdot10^{-4},
+\end{equation}
+que el fondo cubre con bonos, $\text{DV01}^{bonos}_\ell=\sum_sx_{\ell,s}D_s\cdot10^{-4}$, y con swaps receptores en
+pesos. En 2050 el déficit físico de las etapas 6 a 10 suma __dvf1__, __dvf3__, __dvf6__ y __dvfc__ millones de dólares
+por punto base en los cuatro escenarios, y el libro de swaps en pesos de los FFGG llega a __swc1__, __swc3__, __swc6__
+y __swcc__. El faltante del stock no se resuelve con bonos: se traslada al libro de derivados.
+
+\begin{table}[htbp]\centering\small
+\caption{Escenarios de emisión (mediana, salvo el no cubierto en p95; DV01 en US\$ millones por punto base). En rojo,
+la etapa 6 bajo el piso, el déficit no cubierto y el LED en el techo}\label{tab:esce}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrr}\toprule
+& \multicolumn{4}{c}{Dic. 2050} & \multicolumn{4}{c}{Dic. 2100}\\\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+Métrica & 1\% & 3\% & 6\% & Calce & 1\% & 3\% & 6\% & Calce\\\midrule
+__t_esce__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_escenarios_emision.png}
+\caption{Escenarios de emisión: oferta, stock, participación, renta fija que no cabe, duración de la etapa 6, déficit
+DV01, swap en pesos y LED de la etapa 6 (mediana). En rojo, la etapa 6 bajo el piso o en el techo del
+LED.}\label{fig:esc}\end{figure}
+
+\subsection{Límite de exposición a derivados}
+
+El límite se mide fondo por fondo. Para el total de los FFGG la exposición es pequeña frente a su techo, pero la
+etapa 6 concentra el swap en pesos: su EME llega en 2050 a __le61__\%, __le63__\%, __le66__\% y __le6c__\% del fondo en
+los cuatro escenarios, frente a un techo de 2,5\% (Cuadro~\ref{tab:lede6}). La mayoría de las trayectorias está en el
+techo __led1__ con 1\%, __led3__ con 3\%, __led6__ con 6\% y __ledc__ con el calce. Cuando el límite muerde, el
+déficit de DV01 que no cubren ni los bonos ni el swap queda como riesgo de tasa que el fondo no puede tomar.
+
+\begin{table}[htbp]\centering\small
+\caption{Etapa 6: DV01 del swap en pesos (US\$ mill./pb) y EME/V (\% del fondo) por escenario, y EME/V del total de
+los FFGG con el calce (mediana). En rojo, en el techo de 2,5\%}\label{tab:lede6}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrrr}\toprule
+& \multicolumn{2}{c}{1\%} & \multicolumn{2}{c}{3\%} & \multicolumn{2}{c}{6\%} & \multicolumn{2}{c}{Calce} & Total\\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}
+Fecha & DV01 & EME/V & DV01 & EME/V & DV01 & EME/V & DV01 & EME/V & EME/V\\\midrule
+__t_lede6__
+\bottomrule\end{tabular}}\end{table}
+
+\subsection{Participación en el stock}
+
+La medida directa de la restricción es la participación de las administradoras en el valor del stock de bonos
+locales. Al $t_0$ es de __pt0__\% (Figura~\ref{fig:ptd}, Cuadro~\ref{tab:pty}). En diciembre de 2027 los FFGG tienen el
+__pt271__\%, __pt273__\%, __pt276__\% y __pt27c__\% en los cuatro escenarios; en 2050, el __pt501__\%, __pt503__\%,
+__pt506__\% y __pt50c__\%, y en 2075 el __pt751__\%, __pt753__\%, __pt756__\% y __pt75c__\%. El calce mantiene la
+participación agregada, pero no la de cada tramo (Figura~\ref{fig:ptr}, Cuadro~\ref{tab:ptr}): en 2050 el tramo de mayor
+participación es __trmax1__ con 1\% (__trmax1v__\%) y __trmaxc__ con el calce (__trmaxcv__\%), porque las etapas de mayor
+edad concentran la demanda de duración.
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_participacion_densidad.png}
+\caption{Densidad de la participación de las administradoras en el valor del stock de gobierno, corporativo y total por
+escenario: multifondos al $t_0$ y FFGG con costo en cada diciembre (\%; la línea punteada es la mediana).}\label{fig:ptd}\end{figure}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_participacion_escenarios.png}
+\caption{Participación de los FFGG con costo en el stock por escenario: mediana y percentiles 5--95 (\%).}\label{fig:pty}\end{figure}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_participacion_tramo.png}
+\caption{Participación de los FFGG con costo en el stock por tipo y tramo de plazo al vencimiento y año proyectado, por
+escenario (\%, mediana).}\label{fig:ptr}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Participación de los FFGG con costo en el valor del stock (\%, mediana)}\label{tab:pty}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrrrrrr}\toprule
+& \multicolumn{3}{c}{1\%} & \multicolumn{3}{c}{3\%} & \multicolumn{3}{c}{6\%} & \multicolumn{3}{c}{Calce}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}
+Fecha & Gob. & Corp. & Total & Gob. & Corp. & Total & Gob. & Corp. & Total & Gob. & Corp. & Total\\\midrule
+__t_pty__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{table}[htbp]\centering\small
+\caption{Participación de los FFGG con costo por tipo y tramo de plazo al vencimiento (años; \%, mediana)}\label{tab:ptr}
+\begin{tabular}{lrrrrrr}\toprule
+& \multicolumn{3}{c}{1\%} & \multicolumn{3}{c}{Calce}\\\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Tramo & 2030 & 2050 & 2075 & 2030 & 2050 & 2075\\\midrule
+__t_ptr__
+\bottomrule\end{tabular}\end{table}
+
+\subsection{Distribución de los flujos}
+
+Medimos, en cada trayectoria, el traspaso de la conversión del 31 de marzo de 2027 y la compra neta anual de los FFGG
+con costo en 2027, 2030, 2035, 2040, 2050 y 2075, en cada clase de activo. El traspaso de la conversión es la cartera
+de los FFGG recién reportafoleada menos la de los multifondos del mismo día,
+$\Delta_k=\sum_\ell A_\ell w_{\ell,k}-\sum_fA_fw_{f,k}$; la compra neta anual es la suma de enero a diciembre del flujo
+neto prorrateado, el reportafoleo y la venta para postear garantía (en 2027, desde abril).
+
+La conversión es el flujo más concentrado de toda la transición. Con la emisión de calce, su mediana es de US\$
+__cvRFG__ millones en renta fija de gobierno, __cvRFC__ en corporativa, __cvRVN__ en renta variable nacional, __cvRVE__ en
+renta variable extranjera, __cvRFE__ en renta fija extranjera, __cvAA__ en alternativos y __cvIIF__ en IIF. Depende de la
+oferta solo a través de la emisión de diciembre de 2026, que fija el stock libre para las compras de renta fija local:
+con 1\% la compra de gobierno es de __cvrfg1__ y la de IIF de __cviif1__ (__cviifc__ con el calce).
+
+La Figura~\ref{fig:dens} muestra la densidad de los flujos de renta fija local: __frase_dens__ Lo que no cabe en bonos locales se desplaza a IIF, de modo que la densidad de los
+IIF es el espejo de la de la renta fija local (Figura~\ref{fig:otros}). La renta variable y la renta fija extranjera
+dependen poco de la oferta: en 2050 la compra neta mediana de renta variable extranjera es de __qrve501__ millones con
+1\% y __qrve50c__ con el calce, y la de renta fija extranjera de __qrfe501__ y __qrfe50c__ (Cuadro~\ref{tab:dotros}).
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_densidad_flujos.png}
+\caption{Densidad del traspaso de la conversión del 31-03-2027 (primera columna) y de la compra neta anual de los
+FFGG de renta fija de gobierno (arriba) y corporativa (abajo) por escenario de emisión (US\$ millones reales de 2026;
+la línea punteada es la mediana).}\label{fig:dens}\end{figure}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_densidad_otros.png}
+\caption{Densidad del traspaso de la conversión (primera columna) y de la compra neta anual de los FFGG de renta
+variable nacional, renta variable extranjera, renta fija extranjera, alternativos e IIF por escenario de emisión (US\$
+millones reales de 2026).}\label{fig:otros}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Traspaso de la conversión del 31-03-2027 (Conv.) y compra neta anual de los FFGG en 2050 por clase de activo y
+escenario: percentiles 5, 50 y 95 (US\$ millones)}\label{tab:dotros}
+\resizebox{\textwidth}{!}{\begin{tabular}{llrrrrrrrrrrrr}\toprule
+& & \multicolumn{3}{c}{1\%} & \multicolumn{3}{c}{3\%} & \multicolumn{3}{c}{6\%} & \multicolumn{3}{c}{Calce}\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}\cmidrule(lr){12-14}
+Clase & Período & p5 & p50 & p95 & p5 & p50 & p95 & p5 & p50 & p95 & p5 & p50 & p95\\\midrule
+__t_dotros__
+\bottomrule\end{tabular}}\end{table}
+
+\subsection{Coberturas}
+
+La oferta de bonos mueve también las coberturas (Figura~\ref{fig:cob}, Cuadro~\ref{tab:dcob}). En la conversión, los
+FFGG venden US\$ __cvfw__ millones más de UF a plazo que los multifondos y su cobertura NDF cambia en __cvnd__
+millones (medianas con el calce). El forward de UF
+vende toda la renta fija local en UF, de modo que su nocional sigue a la tenencia de bonos en UF y no a la asignación
+estratégica: en 2050 equivale al __fwv1__\%, __fwv3__\%, __fwv6__\% y __fwvc__\% del patrimonio en los cuatro
+escenarios, y la venta neta adicional del año tiene una mediana de __qfw501__, __qfw503__, __qfw506__ y __qfw50c__
+millones. Sin puntos forward, su resultado en 2050 es de __fwr1__, __fwr3__, __fwr6__ y __fwrc__ puntos base del
+patrimonio: es el reajuste de la renta fija en UF que la cobertura devuelve. La cobertura cambiaria no depende de la
+oferta local, porque se define sobre la renta variable y la renta fija extranjeras: la variación anual del nocional de
+NDF en 2050 tiene una mediana de __qnd501__ millones con 1\% y __qnd50c__ con el calce. Toda compra neta de renta
+extranjera que viene de flujos es una compra spot de dólares; sumada al posteo neto de garantía, su mediana es de
+__qsp501__ millones con 1\% y __qsp50c__ con el calce en 2050, y de __cvsp__ millones en la conversión.
+
+Los flujos en dólares se concentran en las fases de la cobertura de referencia (Figura~\ref{fig:fases},
+Cuadro~\ref{tab:fases}). Con el calce, la conversión cambia el nocional NDF en __fs0N__ millones y compra __fs0s__ millones
+spot; durante el primer tramo transitorio (abril a septiembre de 2027, renta fija extranjera cubierta al 100\% y renta
+variable al 4\%) el nocional cambia en __fs1N__ millones, en el segundo (octubre de 2027 a marzo de 2028, renta variable al
+2\%) en __fs2N__ y en los primeros nueve meses del régimen permanente en __fs3N__, cuando la renta variable deja de
+cubrirse y la deuda de alto rendimiento y emergente pasa a regirse por la letra D.
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_usd_fases.png}
+\caption{Flujos mensuales en dólares de la serie AFP (multifondos hasta la conversión, FFGG con costo después), de
+diciembre de 2026 a diciembre de 2029: variación del nocional NDF y compra spot neta de dólares, mediana por escenario y
+percentiles 5--95 con el calce. Sombreado, las fases de la cobertura de referencia; en rojo, la conversión.}\label{fig:fases}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Flujos en dólares por fase de la cobertura de referencia (US\$ millones; mediana por escenario y percentiles 5
+y 95 con el calce)}\label{tab:fases}
+\resizebox{\textwidth}{!}{\begin{tabular}{llrrrrrr}\toprule
+Fase & Flujo & 1\% & 3\% & 6\% & Calce & Calce p5 & Calce p95\\\midrule
+__t_fas__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_densidad_coberturas.png}
+\caption{Densidad de la variación del nocional de forwards de UF (arriba) y de NDF (centro), y de la compra spot neta
+de dólares de los swaps en dólares (abajo), por escenario de emisión: traspaso de la conversión (primera columna) y
+variación anual (US\$ millones reales de 2026).}\label{fig:cob}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Coberturas por escenario: variación del nocional de forwards de UF y de NDF en la conversión (Conv.) y en el
+año, y compra spot neta de dólares; percentiles 5, 50 y 95 (US\$ millones)}\label{tab:dcob}
+\resizebox{\textwidth}{!}{\begin{tabular}{llrrrrrrrrrrrr}\toprule
+& & \multicolumn{3}{c}{1\%} & \multicolumn{3}{c}{3\%} & \multicolumn{3}{c}{6\%} & \multicolumn{3}{c}{Calce}\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}\cmidrule(lr){12-14}
+Cobertura & Período & p5 & p50 & p95 & p5 & p50 & p95 & p5 & p50 & p95 & p5 & p50 & p95\\\midrule
+__t_dcob__
+\bottomrule\end{tabular}}\end{table}
+
+\subsection{Descomposición del valor de la renta fija local}
+
+Desde noviembre de 2026, el cambio del valor de la renta fija local de las administradoras (multifondos hasta la
+conversión y FFGG con costo después) se descompone en
+\begin{equation}\label{eq:desc}
+\Delta V^{RFL}=F^{dem}-\text{Cup}-\text{Venc}+\text{CV}+\text{Rent},
+\end{equation}
+con $F^{dem}$ la parte del flujo demográfico que el prorrateo asigna a la renta fija local, Cup y Venc los cupones y
+los pagos de capital de la tabla de desarrollo (incluidas las amortizaciones parciales), CV la compra o venta neta
+(reinversión de la caja, cambio de fondo, reportafoleo, venta para postear garantía y el traspaso de la conversión) y
+Rent la rentabilidad real, obtenida como residuo. Las componentes son promedios entre trayectorias, de modo que suman
+el cambio total (Figura~\ref{fig:dsc}, Cuadro~\ref{tab:dsb}). Con el calce, entre diciembre de 2026 y 2030 el flujo neto
+explica el __dsflu__\% del movimiento bruto, los cupones el __dscup__\%, los vencimientos el __dsven__\%, la compra o
+venta neta el __dscom__\% y la rentabilidad el __dsren__\%; entre 2061 y 2100, el __dslflu__\%, __dslcup__\%,
+__dslven__\%, __dslcom__\% y __dslren__\%. Los cupones y vencimientos salen a caja y vuelven como compra neta; la
+diferencia entre escenarios está en cuánto de esa reinversión cabe en bonos: entre 2031 y 2040 la compra neta suma
+__dsfn1__ millones con 1\% y __dsfnc__ con el calce.
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_descomposicion_rfl_escenarios.png}
+\caption{Cambio anual del valor de la renta fija local de las administradoras por componente y escenario (US\$ millones
+reales de 2026, promedio entre trayectorias).}\label{fig:dsc}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Descomposición del cambio del valor de la renta fija local por escenario y bloque de años (US\$ millones reales
+de 2026, promedio entre trayectorias)}\label{tab:dsb}
+\resizebox{\textwidth}{!}{\begin{tabular}{llrrrrrr}\toprule
+Escenario & Años & Flujo neto & Cupón & Vencimiento & Compra/venta neta & Rentabilidad & Cambio total\\\midrule
+__t_dsb__
+\bottomrule\end{tabular}}\end{table}
+
+\clearpage
+\section{Parte II. Multifondos y Fondos Generacionales con la emisión de calce}\label{sec:p2}
+
+Esta parte fija la emisión de calce y compara los dos regímenes, ambos con costo. Los multifondos enfrentan la misma emisión que los
+FFGG: la diferencia entre regímenes proviene de la estructura de fondos, los límites, el cambio de fondo y la regla de
+reportafoleo, y no de la escasez de bonos.
+
+\subsection{Puente y conversión}
+
+Entre diciembre de 2026 y marzo de 2027, el flujo neto del sistema es de US\$ __nf_p__ millones. Los cambios de
+fondo mueven US\$ __sw_p__ millones brutos. Al 31 de marzo el patrimonio es US\$ __aum_mar__ millones
+(p5--p95: __aum_p5__--__aum_p95__).
+
+La conversión reemplaza la cartera agregada de los multifondos por la de los FFGG (Cuadro~\ref{tab:conv},
+Figura~\ref{fig:conv}). Se venden __v1x__ millones de __v1__ y __v2x__ de __v2__, y se compran __c1x__ de __c1__ y
+__c2x__ de __c2__. El traspaso bruto, US\$ __conv_b__ millones, cuesta __conv_pb__ puntos base del patrimonio.
+
+\begin{table}[htbp]\centering\small
+\caption{Cartera al 31-03-2027 y traspaso de la conversión (US\$ millones)}\label{tab:conv}
+\begin{tabular}{lrrrrr}\toprule
+& Multifondos & FFGG & \multicolumn{3}{c}{Traspaso FFGG $-$ MF}\\\cmidrule(lr){4-6}
+Categoría & p50 & p50 & p5 & p50 & p95\\\midrule
+__t_conv__
+\bottomrule\end{tabular}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=.9\textwidth]{fig/r_conversion.png}
+\caption{Traspaso de la conversión por categoría. Mediana y percentiles 5--95.}\label{fig:conv}\end{figure}
+
+\subsection{Patrimonio}
+
+El Cuadro~\ref{tab:aum} y la Figura~\ref{fig:aum} muestran el patrimonio en cada diciembre. En 2050 el patrimonio
+de los FFGG con costo es __fm50__\% __frase_fm50__ que el de los multifondos con costo. Los límites estructurales
+impiden a los multifondos alcanzar la cartera de sus afiliados, y estos pagan los costos del cambio de fondo. El
+flujo neto del sistema se vuelve negativo en __nfneg__.
+
+\begin{table}[htbp]\centering\small
+\caption{Patrimonio en cada diciembre (mediana, US\$ millones)}\label{tab:aum}
+\begin{tabular}{lrrr}\toprule
+Fecha & Multifondos & FFGG & FFGG/MF $-1$ (\%)\\\midrule
+__t_aum__
+\bottomrule\end{tabular}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_aum.png}
+\caption{Patrimonio total por régimen (mediana y percentiles 5--95) y por Fondo Generacional con costo.}\label{fig:aum}\end{figure}
+
+\subsection{Reportafoleo}
+
+\begin{itemize}
+\item \textbf{FFGG.} La regla de la Proposición~\ref{prop:reb} rota el __rot_k__\% del patrimonio al año
+(Cuadro~\ref{tab:reb}), con un costo total de __ct_k__ puntos base al año, de los cuales __cfw_k__ corresponden a la
+renovación de los forwards de UF y __csw_k__ a swaps, y un desvío medio de __dv_k__ puntos porcentuales: entre
+diciembres la cartera deriva con los retornos y el prorrateo de los flujos, el objetivo cambia cada trimestre y la
+zona sin transar deja parte del desvío.
+\item \textbf{Multifondos.} Quedan a __dv_mc__ puntos de la cartera FFGG de sus afiliados por los límites del Cuadro A.
+Rotan __rot_mc__\% al año, con un costo total de __ct_mc__ puntos base, de los cuales __sw_m__ corresponden a los
+cambios de fondo.
+\end{itemize}
+
+\begin{table}[htbp]\centering\small
+\caption{Reportafoleo: rotación, costos y desvío respecto del objetivo (medianas desde abril de 2027)}\label{tab:reb}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrr}\toprule
+& Rotación & \multicolumn{6}{c}{Costo (pb/año)} & Desvío\\\cmidrule(lr){3-8}
+Régimen & (\% AUM/año) & Reportafoleo & Cambio de fondo & NDF & Swaps & Forward UF & Total & (pp)\\\midrule
+__t_reb__
+\bottomrule\end{tabular}}
+\par\smallskip\fn{Costos supuestos por categoría (pb del monto transado):}\par
+\begin{tabular}{rrrrrrrrrr}__t_cost__\end{tabular}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_rebalanceo.png}
+\caption{Rotación anual, desvío respecto del objetivo y costo total de transar en el año.}\label{fig:reb}\end{figure}
+
+\subsection{Flujos}
+
+El Cuadro~\ref{tab:fc} descompone la compra neta de renta fija local. En los FFGG el flujo neto prorrateado hacia
+ella es negativo: sus cupones y vencimientos van a caja y se reparten entre todas las categorías, y es el reportafoleo
+de diciembre el que repone la renta fija local. En los multifondos, el cambio de fondo agrega un componente que
+desaparece con la reforma: explica el __var_sw__\% de la varianza de la compra neta mensual de renta variable
+(Apéndice~\ref{app:cf}).
+
+\begin{table}[htbp]\centering\small
+\caption{Compra neta de renta fija local por componente (US\$ millones al año, mediana)}\label{tab:fc}
+\begin{tabular}{lrrrrr}\toprule
+& \multicolumn{2}{c}{FFGG con costo} & \multicolumn{3}{c}{Multifondos con costo}\\\cmidrule(lr){2-3}\cmidrule(lr){4-6}
+Año & Flujo neto & Reportafoleo & Flujo neto & Cambio de fondo & Reportafoleo\\\midrule
+__t_fc__
+\bottomrule\end{tabular}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_flujos_anuales.png}
+\caption{Compra neta anual por grupo de activos y régimen.}\label{fig:flu}\end{figure}
+
+\subsection{Descomposición del valor de la renta fija local}
+
+La descomposición \eqref{eq:desc} separa la serie de las administradoras del contrafactual de los multifondos
+(Figura~\ref{fig:dscmf}, Cuadro~\ref{tab:dab}). El traspaso de la conversión agrega __daconv__ millones a la renta fija
+local en marzo de 2027.
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_descomposicion_rfl.png}
+\caption{Cambio anual del valor de la renta fija local por componente: administradoras (multifondos hasta la
+conversión, FFGG con costo después) y multifondos con costo (US\$ millones reales de 2026, promedio).}\label{fig:dscmf}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Descomposición del cambio del valor de la renta fija local con la emisión de calce (US\$ millones reales de 2026,
+promedio; entre paréntesis, peso en el movimiento bruto del bloque)}\label{tab:dab}
+\resizebox{\textwidth}{!}{\begin{tabular}{llrrrrrr}\toprule
+Serie & Años & Flujo neto & Cupón & Vencimiento & Compra/venta neta & Rentabilidad & Cambio total\\\midrule
+__t_dab__
+\bottomrule\end{tabular}}\end{table}
+
+\subsection{Stock y duración con la emisión de calce}
+
+Con la emisión de calce, la emisión simulada es de US\$ __em27g__ millones en gobierno y __em27c__ en corporativos en
+2027, y de __em50g__ y __em50c__ en 2050 (medianas). En diciembre de 2027 los FFGG tienen el __p10g27__\% del nodo de
+diez años de la curva de gobierno en UF, y en 2040 el __p10g40__\% (Cuadro~\ref{tab:part}, Figura~\ref{fig:part});
+__frase_sat__. Las compras de renta fija local que no caben en el stock son US\$ __fu30__ millones en 2030, __fu40__ en
+2040 y __fu50__ en 2050, el __fup50__\% del patrimonio (Cuadro~\ref{tab:stk}); en los multifondos, US\$ __fum40__
+millones en 2040. El calce mantiene la participación agregada, pero no la de cada nodo: los fondos de mayor edad
+siguen demandando los bonos largos.
+
+La duración refleja el reparto del stock entre etapas (Cuadro~\ref{tab:dur}, Figura~\ref{fig:dur}). El fondo de la
+etapa 6 __frase_e6__ el piso en 2027 (__dur6__ años frente a __piso6__), y su déficit mediano es de __def6_30__ años en
+2030, __def6_40__ en 2040 y __def6_50__ en 2050. Las etapas 1 a 5, sin corredor, pasan de __e15_27__ años en 2027 a
+__e15_40__ en 2040, y los multifondos de __dmf27__ a __dmf40__ años en promedio. __frase_dvc6__ (Cuadro~\ref{tab:dvc},
+Figura~\ref{fig:dvc}).
+
+\begin{table}[htbp]\centering\small
+\caption{Corredor en DV01 de las etapas 6 y 7 (US\$ millones reales de 2026 por punto base, mediana)}\label{tab:dvc}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrrrr}\toprule
+& \multicolumn{5}{c}{E6} & \multicolumn{5}{c}{E7}\\\cmidrule(lr){2-6}\cmidrule(lr){7-11}
+Fecha & Piso & Bonos & Swap CLP & Déficit físico & No cubierto & Piso & Bonos & Swap CLP & Déficit físico & No cubierto\\\midrule
+__t_dvc__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_corredor_dv01.png}
+\caption{Corredor en DV01 con la emisión de calce: renta fija local de la etapa 6 frente al piso, y déficit físico y
+no cubierto por swaps de las etapas 6 a 10 (mediana).}\label{fig:dvc}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{Participación de los FFGG con costo en el valor del stock por curva y nodo DV01 (\%, mediana)}\label{tab:part}
+\begin{tabular}{lrrrrrrrr}\toprule
+& \multicolumn{4}{c}{Diciembre de 2030} & \multicolumn{4}{c}{Diciembre de 2040}\\\cmidrule(lr){2-5}\cmidrule(lr){6-9}
+Curva & 2a & 5a & 8a & 10a & 2a & 5a & 8a & 10a\\\midrule
+__t_part__
+\bottomrule\end{tabular}\end{table}
+
+\begin{table}[htbp]\centering\small
+\caption{Restricción de stock con la emisión de calce: compras de renta fija local que no caben y déficit de duración de la etapa 6}\label{tab:stk}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrr}\toprule
+& \multicolumn{2}{c}{FFGG con costo} & MF con costo & \multicolumn{2}{c}{Déficit E6 (años)} & Participación\\\cmidrule(lr){2-3}\cmidrule(lr){5-6}
+Fecha & US\$ mill./año & \% del AUM & US\$ mill./año & p50 & p95 & máx. (\%)\\\midrule
+__t_stk__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{table}[htbp]\centering\small
+\caption{Duración de la renta fija local de los FFGG con costo (años, mediana)}\label{tab:dur}
+\begin{tabular}{lrrrrrr}\toprule
+Fecha & E1--E5 & E6 & E7 & E8 & E9 & E10\\\midrule
+__t_dur__
+\bottomrule\end{tabular}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_duracion.png}
+\caption{Duración de la renta fija local de los FFGG frente al piso del corredor, de los multifondos y del stock, y
+emisión de calce.}\label{fig:dur}\end{figure}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_participacion.png}
+\caption{Participación en el valor del stock por curva y nodo DV01 en diciembre de 2030.}\label{fig:part}\end{figure}
+
+\subsection{Coberturas y derivados}
+
+\paragraph{Cobertura cambiaria.} La cobertura de referencia de los FFGG cubre la renta fija extranjera de grado de
+inversión y, desde la etapa en que rige la letra D, la deuda de alto rendimiento y emergente. No cubre la renta
+variable después del período transitorio. Los FFGG requieren US\$ __cob27__ millones __frase_cob27__ de cobertura que
+los multifondos en diciembre de 2027, y US\$ __cob28__ millones __frase_cob__ en diciembre de 2028
+(Cuadro~\ref{tab:der}). El resultado de los NDF, sin puntos forward, equivale a __ndpb_fc__ puntos base al año del
+patrimonio en los FFGG con costo y __ndpb_mc__ en los multifondos. La compra spot neta de dólares, que incluye toda
+compra neta de renta extranjera que viene de flujos, es de __spt_fc__ millones al año en los FFGG con costo y
+__spt_mc__ en los multifondos (medianas); la Figura~\ref{fig:fasesmf} la muestra mes a mes en las fases de la cobertura
+de referencia.
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_usd_fases_mf.png}
+\caption{Variación mensual del nocional NDF y compra spot neta de dólares de los multifondos y los FFGG con costo,
+diciembre de 2026 a diciembre de 2029, con las fases de la cobertura de referencia sombreadas y la conversión en
+rojo.}\label{fig:fasesmf}\end{figure}
+
+\paragraph{Cobertura de inflación.} El forward de UF de los FFGG con costo es de US\$ __fwd27__ millones en diciembre de
+2027 (__fwdp27__\% del patrimonio) y de __fwd50__ en 2050 (__fwdp50__\%); el de los multifondos, de __fwdm50__ en 2050
+(__fwdmp50__\%). __frase_fwd__ Sin puntos forward, la cobertura devuelve el reajuste: su
+resultado es de __fwpb_fc__ puntos base al año del patrimonio en los FFGG con costo y __fwpb_mc__ en los
+multifondos con costo.
+
+\paragraph{Swaps y LED.} El primer enganche, en diciembre de 2026, lleva a un objetivo que __lado_u__ fija por __ou__
+millones de dólares por punto base en dólares y __lado_c__ fija por __oc__ en pesos. Por eso __frase_libro__. En
+diciembre de 2027, los FFGG con costo tienen un DV01 de __dvu27__ millones por punto base en dólares y de __dvcl27__ en
+pesos (Cuadro~\ref{tab:der}). El DV01 en pesos crece con el déficit de duración. El LED de la etapa 6 llega a
+__lede6_40__\% del fondo en 2040 y a __lede6_50__\% en 2050, frente a un techo de 2,5\%, con el __tece6_50__\% de las
+trayectorias en el techo en 2050 (Cuadro~\ref{tab:led}, Figura~\ref{fig:led}). Las etapas 1 a 5 no superan
+__lede15_50__\% en 2050. En los multifondos el mayor uso es el del fondo E, con __ledmfe_50__\% frente a un techo de
+2\%, y el del A llega a __ledmfa_50__\%.
+
+\begin{table}[htbp]\centering\small
+\caption{Swaps y coberturas en cada diciembre (mediana; US\$ millones y DV01 en US\$ mill./pb)}\label{tab:der}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrrrr}\toprule
+& \multicolumn{4}{c}{DV01} & Uso LED & \multicolumn{2}{c}{NDF} & \multicolumn{2}{c}{Forward UF} & Resultado forward\\\cmidrule(lr){2-5}\cmidrule(lr){7-8}\cmidrule(lr){9-10}
+Fecha & USD FFGG & CLP FFGG & USD MF & CLP MF & máx. (\%) & FFGG & MF & FFGG & MF & UF FFGG (anual)\\\midrule
+__t_der__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_derivados.png}
+\caption{DV01 de swaps, nocional de NDF y de forwards de UF en diciembre, y resultado anual de los forwards de UF como
+fracción del patrimonio (mediana y percentiles 5--95).}\label{fig:der}\end{figure}
+
+\begin{table}[htbp]\centering\small
+\caption{LED: exposición máxima esperada como \% del fondo tras el enganche de diciembre (mediana)}\label{tab:led}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrrr}\toprule
+& \multicolumn{6}{c}{Fondos Generacionales} & \multicolumn{3}{c}{Multifondos}\\\cmidrule(lr){2-7}\cmidrule(lr){8-10}
+Fecha & E1 & E5 & E6 & E7 & E10 & E6 en el techo (\% tray.) & A & C & E\\\midrule
+__t_led__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_led.png}
+\caption{Exposición máxima esperada en derivados como \% del fondo (mediana) frente a los techos del LED.}\label{fig:led}\end{figure}
+
+\subsection{Tracking error}
+
+El tracking error ex post a 36 meses de los FFGG con costo promedia __te_fc__\% mensual, __frase_te__ máximo de
+__te_max__\%, y supera el máximo en el __te_v__\% de las combinaciones de etiqueta y mes (Cuadro~\ref{tab:te},
+Figura~\ref{fig:te}). Sin el resultado de los swaps sería de __te_fcs__\%, y sin el de los forwards de UF de
+__te_fcf__\%: la cartera de referencia no tiene coberturas de inflación, y el reajuste que el forward devuelve se
+mueve con la inflación del mes. El tracking error se concentra en E6 (__te6__\%) y E7 (__te7__\%;
+Cuadro~\ref{tab:tel}). La razón es el calendario. Cada cinco años, en marzo, la ventana de nacimiento completa entra a
+la etapa siguiente con la cartera de la anterior, y el reportafoleo anual la corrige en diciembre. En __anio_tr0__, la
+duración de la renta fija local de E6 cae de __e6a__ a __e6d__ años en marzo y vuelve a __e6c__ en diciembre. La
+desviación mensual de la diferencia de retorno de E6 es de __te6tr__\% entre abril y noviembre de esos años, frente a
+__te6r__\% en el resto de los meses y __te6dic__\% en diciembre, cuando la escalera se revaloriza exacta
+(Cuadro~\ref{tab:tecomp}). En los multifondos, que no logran
+la cartera de sus afiliados, llega a __te_mc__\% (__te_mcs__\% sin swaps).
+
+\begin{table}[htbp]\centering\small
+\caption{Tracking error ex post a 36 meses (\% mensual, mediana) y exceso sobre el máximo}\label{tab:te}
+\begin{tabular}{lrrrrrr}\toprule
+& \multicolumn{4}{c}{Tracking error} & \multicolumn{2}{c}{Sobre el máximo (\%)}\\\cmidrule(lr){2-5}\cmidrule(lr){6-7}
+Régimen & Total & Sin swaps USD & Sin swaps & Sin forward UF & Total & Sin swaps USD\\\midrule
+__t_te__
+\bottomrule\end{tabular}\end{table}
+
+\begin{table}[htbp]\centering\small
+\caption{Tracking error de los FFGG con costo por etapa (\% mensual, mediana)}\label{tab:tel}
+\begin{tabular}{lrrrr}\toprule
+Etapa & Total & Sin swaps USD & Sin swaps & Sobre el máximo (\% de meses)\\\midrule
+__t_tel__
+\bottomrule\end{tabular}\end{table}
+
+\begin{table}[htbp]\centering\small
+\caption{Desviación mensual de la diferencia de retorno real de los FFGG con costo por tipo de mes (\%)}\label{tab:tecomp}
+\begin{tabular}{lrrr}\toprule
+Etapa & Transición (abr.--nov.) & Diciembre & Resto\\\midrule
+__t_tecomp__
+\bottomrule\end{tabular}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_te.png}
+\caption{Tracking error ex post de los FFGG con costo por etiqueta frente al máximo regulatorio, y descomposición por
+régimen.}\label{fig:te}\end{figure}
+
+\clearpage
+\section{Conclusiones}
+
+La restricción que organiza la transición a Fondos Generacionales es la oferta de bonos locales. Para que las
+administradoras conserven su participación en el stock, la emisión de gobierno y corporativos debería crecer __gc1__\%
+real anual hasta 2050. Con crecimientos de 1\% y 3\%, el patrimonio de los fondos crece más rápido que el stock, la
+participación de los fondos satura los nodos de la escalera y una fracción creciente de la demanda de renta fija local
+termina en instrumentos de corto plazo; con 6\%, el stock acompaña al patrimonio en el agregado, pero los nodos largos
+igual se saturan. Las etapas de mayor edad cumplen su corredor a costa de acortar las de menor
+edad, y la duración que falta se reemplaza con swaps receptores en pesos hasta que el límite de exposición a derivados
+de la etapa 6 lo impide. La velocidad a la que crece la oferta decide cuándo se activa cada una de esas restricciones
+y, a través de la tenencia de bonos en UF, el tamaño de la cobertura de inflación.
+
+Con la emisión que calza la demanda, la comparación con los multifondos aísla lo que la reforma cambia por sí misma.
+Desaparece el cambio voluntario de fondo, que en los multifondos explica el __var_sw__\% de la varianza de la compra
+neta de renta variable. Aparecen dos flujos: el prorrateo mensual del flujo neto, que es predecible, y el reportafoleo
+de diciembre, cuya magnitud depende de la regla. Una regla con costos de transacción dentro de las bandas regulatorias
+rota el __rot_k__\% del patrimonio al año, y su forma explícita permite evaluar el ancho de la zona sin transar. Un
+reportafoleo solo anual deja a la etapa 6 con la cartera de la etapa 5 durante nueve meses cada cinco años, lo que
+concentra el tracking error en esos meses y sugiere reportafolear también en el mes de cada transición. La cobertura
+cambiaria del benchmark implica US\$ __cob28__ millones __frase_cob__ de cobertura que los multifondos en diciembre de
+2028. Las tres restricciones afectan la curva de tasas local, el mercado cambiario y la liquidez de los fondos, y deben
+considerarse en la política de emisión y en la implementación.
+
+\begin{thebibliography}{9}
+\bibitem[Constantinides(1986)]{Constantinides1986} Constantinides, G. M. (1986). Capital market equilibrium with transaction costs. \emph{Journal of Political Economy}, 94(4), 842--862.
+\bibitem[Da et~al.(2018)]{DaLarrainSialmTessada2018} Da, Z., Larrain, B., Sialm, C. y Tessada, J. (2018). Destabilizing financial advice: Evidence from pension fund reallocations. \emph{Review of Financial Studies}, 31(10), 3720--3755.
+\bibitem[Davis y Norman(1990)]{DavisNorman1990} Davis, M. H. A. y Norman, A. R. (1990). Portfolio selection with transaction costs. \emph{Mathematics of Operations Research}, 15(4), 676--713.
+\bibitem[Demarta y McNeil(2005)]{DemartaMcNeil2005} Demarta, S. y McNeil, A. J. (2005). The t copula and related copulas. \emph{International Statistical Review}, 73(1), 111--129.
+\bibitem[G\^arleanu y Pedersen(2013)]{GarleanuPedersen2013} G\^arleanu, N. y Pedersen, L. H. (2013). Dynamic trading with predictable returns and transaction costs. \emph{Journal of Finance}, 68(6), 2309--2340.
+\bibitem[Mitchell y Utkus(2022)]{MitchellUtkus2022} Mitchell, O. S. y Utkus, S. P. (2022). Target-date funds and portfolio choice in 401(k) plans. \emph{Journal of Pension Economics and Finance}, 21(4), 519--536.
+\bibitem[Opazo et~al.(2015)]{OpazoRaddatzSchmukler2015} Opazo, L., Raddatz, C. y Schmukler, S. L. (2015). Institutional investors and long-term investment: Evidence from Chile. \emph{World Bank Economic Review}, 29(3), 479--522.
+\bibitem[Parker et~al.(2023)]{ParkerSchoarSun2023} Parker, J. A., Schoar, A. y Sun, Y. (2023). Retail financial innovation and stock market dynamics: The case of target date funds. \emph{Journal of Finance}, 78(5), 2673--2723.
+\bibitem[Raddatz y Schmukler(2013)]{RaddatzSchmukler2013} Raddatz, C. y Schmukler, S. L. (2013). Deconstructing herding: Evidence from pension fund investment behavior. \emph{Journal of Financial Services Research}, 43(1), 99--126.
+\end{thebibliography}
+
+\appendix
+\section{Demostración de la Proposición~\ref{prop:reb}}
+
+El objetivo es la suma de un término cuadrático estrictamente convexo y términos convexos, y el conjunto factible es
+un poliedro no vacío y compacto. Por lo tanto, la solución existe y es única. Como las restricciones son lineales,
+las condiciones de Karush--Kuhn--Tucker son necesarias y suficientes. Con multiplicadores $\nu$ para
+$\mathbf 1^\top w=1$, $\lambda\ge0$ para $Gw\le g$, y $\alpha_k,\beta_k\ge0$ para las cotas, la condición de
+estacionariedad en la coordenada $k$ es
+\[
+0\in\gamma(w_k-t_k)+c_k\,\partial|w_k-\tilde w_k|+\nu+(G^\top\lambda)_k-\alpha_k+\beta_k .
+\]
+Si se fijan $\nu$ y $\lambda$, el problema se separa por coordenadas: cada $w_k$ minimiza
+$\tfrac{\gamma}{2}(w_k-a_k)^2+c_k|w_k-\tilde w_k|$ sobre $[\underline b_k,\bar b_k]$, con
+$a_k=t_k-(\nu+(G^\top\lambda)_k)/\gamma$.
+
+Sin cotas, el minimizador es el umbral suave $S_{z_k}(a_k;\tilde w_k)$ con $z_k=c_k/\gamma$. Como la función es
+convexa en una variable, el minimizador sobre el intervalo es la proyección de ese punto. Cada $w_k(\nu)$ es continua
+y no creciente en $\nu$, así que $\sum_kw_k(\nu)$ también lo es, y la condición $\sum_kw_k=1$ determina $\nu$. La
+holgura complementaria de $\lambda$ completa el sistema. \qed
+
+\section{Cambio de fondo en los multifondos}\label{app:cf}
+
+En los multifondos, el cambio de fondo explica el __var_sw__\% de la varianza de la compra neta mensual de renta
+variable. Su desviación estándar baja de __sd_mf__ a __sd_mfs__ millones al excluirlo (Cuadro~\ref{tab:des}). En los
+FFGG ese canal no existe: el flujo neto se reparte a prorrata cada mes y el reportafoleo concentra las reasignaciones en
+diciembre, con una desviación estándar de __sd_k__ millones.
+
+La ruta de mayor monto es __ruta__, con US\$ __ruta_x__ millones anuales en 2027--2036. El Cuadro~\ref{tab:tim}
+reporta, para cada ruta, la diferencia de retorno acumulado entre destino y origen en los meses posteriores al
+traspaso, ponderada por monto y neta de la diferencia incondicional. En la historia, a doce meses, E$\to$A rinde
+__tEA__ pp, D$\to$A __tDA__ pp y A$\to$E __tAE__ pp frente a la diferencia promedio entre los fondos. En la simulación,
+con retornos independientes en el tiempo, el timing neto es cercano a cero (__tEAs__ pp en E$\to$A), lo que sirve de
+control.
+
+\begin{table}[htbp]\centering\small
+\caption{Compra neta mensual de renta variable desde abril de 2027 (US\$ millones)}\label{tab:des}
+\begin{tabular}{lrrrr}\toprule
+& Desv. est. & p1 & p99 & $\rho(F_t,r^A_{t-1})$\\\midrule
+__t_des__
+\bottomrule\end{tabular}\end{table}
+
+\begin{table}[htbp]\centering\small
+\caption{Monto por ruta y timing neto (pp)}\label{tab:tim}
+\begin{tabular}{lrrrrrr}\toprule
+& \multicolumn{2}{c}{US\$ millones/año} & \multicolumn{3}{c}{Histórico} & Simulado\\\cmidrule(lr){2-3}\cmidrule(lr){4-6}\cmidrule(lr){7-7}
+Ruta & Hist. & Sim. 2027--36 & 1 mes & 3 meses & 12 meses & 12 meses\\\midrule
+__t_tim__
+\bottomrule\end{tabular}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_rutas.png}
+\caption{Flujo neto por activo de cada ruta de cambio de fondo.}\label{fig:rut}\end{figure}
+
+\section{Garantía de los swaps en dólares}\label{app:gar}
+
+Cuando el valor de mercado de los swaps en dólares cae, el aumento de garantía se financia vendiendo activos según una
+regla de liquidación. En las etapas 6 a 10 y en los fondos D y E se vende primero la renta fija local con duración
+menor a cinco años y luego la renta variable extranjera; en las etapas 1 a 5 y en los fondos A a C, al revés. Si no
+alcanza, se vende el resto de la cartera a prorrata. Cuando el valor sube, la garantía devuelta va a caja. Lo que vence
+del valor positivo se cobra a caja; lo que vence del negativo se paga con la garantía.
+
+Con la emisión de calce, los FFGG con costo postean US\$ __post_fc__ millones al año y reciben de vuelta __dev_fc__
+(medianas; Cuadro~\ref{tab:dreg}). Postear obliga a vender US\$ __vg50__ millones al año en la mediana y __vg95__ en el
+percentil 95; en el peor año de cada trayectoria, la venta llega a __vgw__ millones en el percentil 95. En los
+multifondos la venta es de __vgm50__ millones al año. En el percentil 95 de diciembre de 2030, la garantía posteada
+llega a US\$ __gp30__ millones y el valor positivo no utilizable a __gr30__ millones. En un año malo (percentil 5), los
+swaps en dólares pierden US\$ __plsu__ millones, los swaps en pesos __plsc__ y los NDF __plndf__.
+
+\begin{table}[htbp]\centering\small
+\caption{Garantía por régimen desde abril de 2027 (US\$ millones al año, mediana; DV01 en US\$ mill./pb)}\label{tab:dreg}
+\resizebox{\textwidth}{!}{\begin{tabular}{lrrrrrrrr}\toprule
+& \multicolumn{2}{c}{DV01 medio} & \multicolumn{2}{c}{Garantía} & \multicolumn{3}{c}{Venta para postear} & Primer\\\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-8}
+Régimen & USD & CLP & Posteo & Devolución & p50 & p95 & Peor año p95 & balde (\%)\\\midrule
+__t_dreg__
+\bottomrule\end{tabular}}\end{table}
+
+\begin{figure}[htbp]\centering\includegraphics[width=\textwidth]{fig/r_garantias.png}
+\caption{Garantía posteada en diciembre y venta anual de activos para postearla (mediana y percentiles 5--95).}\label{fig:gar}\end{figure}
+
+\section{Parámetros}
+
+\begin{table}[htbp]\centering\small
+\caption{Parámetros principales}
+\begin{tabular}{lr}\toprule Parámetro & Valor\\\midrule
+__t_par__
+\bottomrule\end{tabular}\end{table}
+
+\end{document}
+'''
+tabs = dict(t_conv=t_conv, t_reb=t_reb, t_aum=t_aum, t_tim=t_tim, t_der=t_der, t_dreg=t_dreg, t_te=t_te, t_tel=t_tel, t_dur=t_dur, t_des=t_des,
+            t_vp=t_vp, t_cost=t_cost, t_par=t_par, t_esc=t_esc, t_ar1=t_ar1, t_stk=t_stk, t_part=t_part, t_fc=t_fc, t_tecomp=t_tecomp,
+            t_dvc=t_dvc, t_led=t_led, t_esce=t_esce, t_lede6=t_lede6, t_dcob=t_dcob, t_dotros=t_dotros, t_pty=t_pty, t_ptr=t_ptr, t_fas=t_fas,
+            t_dsb=t_dsb, t_dab=t_dab)
+for k, v in {**D, **tabs}.items():
+    tex = tex.replace(f'__{k}__', str(v))
+open(f'{O}/paper.tex', 'w').write(tex)
+for _ in range(3):
+    subprocess.run(['pdflatex', '-interaction=nonstopmode', 'paper.tex'], cwd=O, capture_output=True)
+print('ok', f'{O}/paper.pdf')

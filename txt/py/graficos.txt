@@ -1,0 +1,41 @@
+"""Estilo y utilidades de graficos (matplotlib).
+
+Modulo propio (Claude). Paleta categorica en orden fijo (azul, naranja, aqua, amarillo, magenta, verde,
+violeta, rojo), tinta neutra para textos y grilla recesiva.
+"""
+import numpy as np
+import matplotlib.pyplot as plt
+
+ROJO = '#d03b3b'
+SERIES = ['#2a78d6', '#eb6834', '#1baf7a', '#eda100', '#e87ba4', '#008300', '#6250d6', '#e34948']
+TINTA, TINTA2, GRILLA, FONDO = '#0b0b0b', '#52514e', '#e4e3df', '#fcfcfb'
+AZULES = ['#cfe1f6', '#9cc2ec', '#6aa2e2', '#2a78d6', '#1c5aa6', '#123c70']
+
+
+def estilo():
+    plt.rcParams.update({
+        'figure.facecolor': FONDO, 'axes.facecolor': FONDO, 'savefig.facecolor': FONDO,
+        'axes.edgecolor': GRILLA, 'axes.labelcolor': TINTA2, 'axes.titlecolor': TINTA,
+        'axes.titlesize': 11, 'axes.titleweight': 'bold', 'axes.titlelocation': 'left',
+        'axes.labelsize': 9, 'xtick.color': TINTA2, 'ytick.color': TINTA2, 'xtick.labelsize': 8,
+        'ytick.labelsize': 8, 'axes.grid': True, 'grid.color': GRILLA, 'grid.linewidth': 0.6,
+        'axes.spines.top': False, 'axes.spines.right': False, 'axes.prop_cycle': plt.cycler(color=SERIES),
+        'lines.linewidth': 2.0, 'legend.frameon': False, 'legend.fontsize': 8, 'font.size': 9,
+        'figure.dpi': 110, 'savefig.dpi': 170, 'savefig.bbox': 'tight'})
+
+
+def abanico(ax, x, Y, color, etiqueta, bandas=((5, 95), (25, 75))):
+    """Mediana y bandas de percentiles de Y (simulaciones x tiempo)."""
+    for i, (lo, hi) in enumerate(bandas):
+        ax.fill_between(x, np.percentile(Y, lo, axis=0), np.percentile(Y, hi, axis=0),
+                        color=color, alpha=0.14 + 0.12 * i, lw=0)
+    ax.plot(x, np.median(Y, axis=0), color=color, lw=2, label=etiqueta)
+
+
+def miles(ax, eje='y'):
+    f = lambda v, _: f'{v:,.0f}'.replace(',', '.')
+    (ax.yaxis if eje == 'y' else ax.xaxis).set_major_formatter(plt.FuncFormatter(f))
+
+
+def guardar(fig, ruta):
+    fig.savefig(ruta)

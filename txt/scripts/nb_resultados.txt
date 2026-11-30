@@ -1,0 +1,1299 @@
+# Script propio (Claude): genera jupyter/02_resultados.ipynb (exploratorio, simulación y análisis de resultados).
+import sys
+sys.path.insert(0, sys.argv[1] + '/scripts')
+from nb_util import NB, CABECERA
+
+nb = NB()
+nb.md(r'''
+# 02 · Parte II: multifondos frente a FFGG con la emisión que calza la demanda
+
+El hilo conductor del estudio es la oferta de bonos. La Parte I (notebook 03) compara cuatro escenarios de emisión de
+RFG y RFC: crecimiento real de 1%, 3% y 6% anual, y **calce**, la emisión que mantiene la participación de las AFP del
+$t_0$ en el stock. Este cuaderno es la Parte II: calibra el modelo y compara los multifondos (contrafactual) con los
+FFGG bajo el escenario de calce, de modo que la diferencia entre regímenes no venga de la escasez de bonos.
+
+| Régimen | Reportafoleo anual (diciembre) | Costos | Cambio de fondo |
+|---|---|---|---|
+| **MF con costo** (contrafactual desde abr-27) | $\min\tfrac{\gamma}{2}\lVert w-w^{bm}\rVert^2+c^\top\lvert w-\tilde w\rvert$ con el Cuadro A; $w^{bm}$ = cartera FFGG de sus propios afiliados | descontados | sí (cópula de pcje) |
+| **FFGG con costo** | $\min\tfrac{\gamma}{2}\lVert w-w^\star(q)\rVert^2+c^\top\lvert w-\tilde w\rvert$ dentro de las bandas del Anexo 1; RFL por programa lineal sobre la escalera | descontados | no |
+
+Los dos regímenes comparten la demografía, los mercados y la emisión de cada trayectoria; ambos pagan costos de
+transacción.
+
+**Emisión de calce.** En cada diciembre la demanda de las AFP por tipo $c$ (RFG, RFC) es el objetivo de los FFGG con
+costo, $\text{Dem}_c=\sum_\ell A_\ell w^\star_{\ell,c}$ (antes de la conversión, $\sum_fA_fw_{f,c}$ de los MF), y se emite
+$$E_c=\max\Big(\frac{\text{Dem}_c}{\theta_c}-\text{stock vivo}_c,\;0\Big)\Big/\text{UF},$$
+con $\theta_c$ la participación AFP del $t_0$, repartida por tramo según la emisión media reciente y dentro del tramo a
+prorrata de los bonos de un año sorteado. MF y FFGG enfrentan la misma emisión.
+
+**Ciclo mensual.** Cada mes la cópula genera retornos, tasas y el cambio de fondo. El flujo neto (cotizaciones,
+retiro programado, primas de renta vitalicia, herencias, cambio de fondo y la caja de cupones, vencimientos y
+derivados) se prorratea sobre la cartera antes de los retornos. En diciembre se reportafolea hacia el objetivo.
+
+**Renta fija local.** La RFG y la RFC vienen por nemotécnico y se agrupan en una escalera por curva (RFG UF, RFG
+pesos, RFC UF) y año de vencimiento. Se valorizan mes a mes por DV01 en los nodos 2, 5, 8 y 10 años, y cada
+diciembre la escalera baja un peldaño, entran las emisiones del año y se revaloriza exacto.
+
+**Coberturas y derivados.**
+
+- **NDF:** cubren la exposición en US\$ (MF: la razón del $t_0$; FFGG: cobertura del benchmark y mínimo de la letra D).
+- **Forwards UF/CLP:** venden a plazo toda la RFL en UF (escalera RFG UF y RFC UF, y el CFI si su curva es UF). El
+  nocional en UF se fija en cada reportafoleo y se renueva cada mes sin carry, como los NDF:
+  $\text{P\&L}_t=-X\,(\text{UF}_t-\text{UF}_{t-1})$. No cuentan en el LED ni postean garantía.
+- **Swaps:** la RFE física toma el DV01 de su índice (`rfe_cuadre_dv01`), así que los swaps USD solo cuadran el
+  residuo por pesos; los swaps CLP cuadran la RFL por DV01 total en cada diciembre, sujetos al LED. Solo los swaps USD
+  postean garantía (anexo B).
+
+**Insumos.** El modelo lee solo dos Excel:
+
+- `data/insumos_usuario.xlsx`: datos del usuario, una hoja por tabla con las columnas exactas, más la población
+  agregada, la mortalidad y la proyección WPP. Los montos vienen en US\$ Mill. y se pasan a pesos con el dólar de
+  fin de mes de su fecha; el stock por nemotécnico, en nominal de cada bono (UF o pesos); la población, en pesos.
+- `data/normativa/limites_parametros.xlsx`: restricciones normativas y parámetros.
+
+Hasta el 31-03-2027 solo existen los MF. En esa fecha los saldos se convierten a FFGG por año de nacimiento. Los
+resultados se reportan en cada diciembre, en US\$ Mill. reales de $t_0$, y los DV01 en US\$ Mill./pb. El cambio de
+fondo por ruta (anexo A) y las garantías (anexo B) quedan al final.
+''')
+nb.co(CABECERA + '''
+import os, time
+from scipy import stats
+import retornos as rt
+import rebalanceo as rb
+import demografia as dm
+import bonos as bo
+fx, ind, fl, cf, pen = usuario('fx'), usuario('indices'), usuario('flujos'), usuario('cambio_fondo'), usuario('pensiones')
+act, stk, stt, des = usuario('activos'), usuario('stock'), usuario('stock_tramo'), usuario('desarrollo')
+swp, ndf, aub = usuario('swap'), usuario('ndf'), usuario('aum_bucket')
+pob = usuario('poblacion')
+t0, tc, tf = (pd.Timestamp(par[k]) for k in ['fecha_t0', 'fecha_conversion', 'fecha_fin'])
+fxm = dt.fx_mensual(fx)
+uf0, usd0 = fxm.loc[t0, 'UF'], fxm.loc[t0, 'USD']
+act = dt.a_clp(act, ['aum'], fxm)
+fl = dt.a_clp(fl, ['flujo', 'patrimonio'], fxm)
+pen = dt.a_clp(pen, ['programado', 'vitalicia'], fxm)
+aub = aub.assign(aum=lambda df_: df_['aum'] * 1e6 * usd0)
+fechas = pd.date_range(t0, tf, freq='ME')
+T, m_conv = len(fechas) - 1, fechas.get_loc(tc)
+COH = np.arange(int(pob['anio_nacimiento'].min()), tf.year - 14)
+REG = ['MF con costo', 'FFGG con costo']
+VI = {'MF con costo': ('mf', 0), 'FFGG con costo': ('fg', 0)}
+COL = {'MF con costo': gr.SERIES[1], 'FFGG con costo': gr.SERIES[2]}
+RC = ['MF con costo', 'FFGG con costo']
+LAB = {r_: r_.split()[0] for r_ in RC}
+def g_(base_, r_):
+    """Salida de la simulacion para un regimen: sim['<base>_mf'][v] o sim['<base>_fg'][v]."""
+    k_, i_ = VI[r_]
+    return sim[f'{base_}_{k_}'][i_]
+def musd(clp_):
+    return clp_ / usd0 / 1e6
+resumen = {}
+print(f"{pob['personas'].sum():,.0f} afiliados en {len(pob):,} celdas de población; t0 = {t0:%d-%m-%Y}; conversión = {tc:%d-%m-%Y}; fin = {tf:%d-%m-%Y}; T = {T} meses")
+''')
+
+# ======================================================== 1. datos y calibracion
+nb.md(r'''
+## 1. Datos y calibración
+
+### 1.1 Factores y cópula de retornos
+
+Los factores mensuales son:
+
+- los retornos de RVN, IIF, RVEDEV, RVEEME, RFEIG, RFEHY, RFEEME y AA;
+- la variación en pb de la curva simulada de cada rol de `curvas_mapa` (RFG UF, RFG pesos, RFC UF, swap CLP y swap
+  USD) en los nodos de `nodos_dv01` (2, 5, 8 y 10 años; interpolación lineal en el plazo);
+- dólar y UF.
+
+Se modelan con una cópula t y marginales empíricas, con $R=\sin(\pi\hat\tau/2)$ y $\hat\nu$ por verosimilitud
+perfilada. En la tabla, los retornos van en % y las tasas en pb.
+''')
+nb.co('''
+ROLES = bo.ROLES + ['swap_clp', 'swap_usd']
+mapa = N['curvas_mapa']
+CURV = list(mapa.query('simula == 1').set_index('rol').loc[ROLES, 'id_curva'])
+NOD = N['nodos_dv01']['plazo'].to_numpy(float)
+CORTES = N['nodos_dv01']['hasta'].to_numpy(float)[:-1]
+cur = usuario('curvas')
+niv = dt.niveles_curvas(cur, CURV, NOD)
+F_hist = dt.factores(ind, niv, fxm).loc[par['ventana_desde']:]
+fac = list(F_hist.columns)
+cop_r = cp_.ajustar_t(F_hist.to_numpy())
+sim_f = pd.DataFrame(cp_.simular_t(cop_r, 200_000, np.random.default_rng(5)), columns=fac)
+esc = pd.Series(np.where(F_hist.columns.str.contains('|', regex=False), 1.0, 100.0), index=fac)
+val_r = pd.DataFrame({'unidad': np.where(esc == 1, 'pb', '%'), 'media_anual_hist': F_hist.mean() * 12 * esc, 'media_anual_sim': sim_f.mean() * 12 * esc,
+                      'vol_anual_hist': F_hist.std() * 12**0.5 * esc, 'vol_anual_sim': sim_f.std() * 12**0.5 * esc,
+                      'p1_hist': F_hist.quantile(.01) * esc, 'p1_sim': sim_f.quantile(.01) * esc})
+val_r.to_csv(f'{R}/outputs/tablas/r_factores.csv')
+resumen.update(nu_retornos=float(cop_r['nu']), meses_muestra=len(F_hist),
+               err_corr=float(np.abs(np.corrcoef(sim_f.to_numpy().T) - np.corrcoef(F_hist.to_numpy().T)).max()))
+print(f"{len(F_hist)} meses ({F_hist.index.min():%m-%Y} a {F_hist.index.max():%m-%Y}); nu = {cop_r['nu']:.0f}; "
+      f"error máximo de correlación simulada vs histórica = {resumen['err_corr']:.3f}")
+fig, ax = plt.subplots(figsize=(9, 7.5))
+im = ax.imshow(cop_r['R'], cmap='RdBu_r', vmin=-1, vmax=1)
+ax.set_xticks(range(len(fac)), fac, rotation=90, fontsize=6)
+ax.set_yticks(range(len(fac)), fac, fontsize=6)
+ax.grid(False)
+ax.set(title=f"Matriz R de la cópula t de retornos (ν = {cop_r['nu']:.0f})")
+fig.colorbar(im, ax=ax, shrink=0.7)
+gr.guardar(fig, f'{R}/outputs/figuras/r_copula_retornos.png')
+val_r.round(2)
+''')
+nb.md(r'''
+### 1.2 Cambio de fondo
+
+Retorno de cada multifondo neto de flujos: $r_{f,t}=(P_{f,t}-P_{f,t-1}-F_{f,t})/P_{f,t-1}$. La cópula t de
+$(\text{pcje}_t,r^A_{t-1},r^E_{t-1})$ se valida comparando el pcje observado y el simulado por quintil de
+$r^A_{t-1}-r^E_{t-1}$.
+''')
+nb.co('''
+r_mf_h = dt.retornos_mf(fl)
+pc_h = cf.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).set_index('fecha')['pcje']
+X3 = (pc_h.to_frame().join(r_mf_h[['A', 'E']].shift().rename(columns={'A': 'rA_1', 'E': 'rE_1'}))
+      .loc[par['ventana_desde']:].dropna())
+cop_p = cp_.ajustar_t(X3.to_numpy())
+rep_ = 300
+xs = rt.muestrear_pcje(cop_p, np.repeat(X3[['rA_1', 'rE_1']].to_numpy(), rep_, 0), np.random.default_rng(11))
+q_obs = pd.qcut(X3['rA_1'] - X3['rE_1'], 5, labels=['Q1 (A peor)', 'Q2', 'Q3', 'Q4', 'Q5 (A mejor)'])
+q_rep = np.repeat(np.asarray(q_obs), rep_)
+val_p = pd.DataFrame({'observado': X3['pcje'].groupby(q_obs, observed=True).mean(),
+                      'simulado': pd.Series(xs).groupby(q_rep).mean(),
+                      'obs_p10': X3['pcje'].groupby(q_obs, observed=True).quantile(0.1), 'sim_p10': pd.Series(xs).groupby(q_rep).quantile(0.1),
+                      'obs_p90': X3['pcje'].groupby(q_obs, observed=True).quantile(0.9), 'sim_p90': pd.Series(xs).groupby(q_rep).quantile(0.9)})
+val_p.to_csv(f'{R}/outputs/tablas/r_validacion_pcje.csv')
+resumen.update(nu_pcje=float(cop_p['nu']), pcje_media=float(X3['pcje'].mean()), pcje_sd=float(X3['pcje'].std()))
+fig, ax = plt.subplots(figsize=(8, 3.6))
+xq = np.arange(5)
+ax.fill_between(xq, val_p['sim_p10'], val_p['sim_p90'], color=gr.SERIES[0], alpha=0.15, lw=0)
+ax.plot(xq, val_p['simulado'], color=gr.SERIES[0], marker='s', label='simulado (media; p10–p90)')
+ax.plot(xq, val_p['observado'], color=gr.SERIES[1], marker='o', label='observado (media)')
+ax.scatter(np.repeat(xq, 2), val_p[['obs_p10', 'obs_p90']].to_numpy().ravel(), color=gr.SERIES[1], s=14, marker='_')
+ax.set_xticks(xq, val_p.index)
+ax.axhline(0, color=gr.TINTA2, lw=0.8)
+ax.set(title=f"pcje por quintil de r_A − r_E en t−1 (ν = {cop_p['nu']:.0f})", ylabel='%')
+ax.legend(fontsize=7)
+gr.guardar(fig, f'{R}/outputs/figuras/r_copula_pcje.png')
+val_p.round(3)
+''')
+nb.md(r'''
+### 1.3 Población, cartera, escalera de bonos y derivados
+
+**Escalera.** Cada bono del `stock` en circulación al $t_0$ (outstanding, en nominal) se clasifica por la categoría
+e `id_curva` de `activos` o, si no está, por el prefijo de `prefijos_nemo`; su vencimiento es el último flujo de
+`desarrollo`. El rol de su curva sale de `curvas_mapa`: RFG UF, RFG pesos o RFC UF (los pocos RFC
+en pesos se valorizan con la curva RFC UF). El peldaño $(r,k)$ reúne los bonos del rol $r$ que vencen $k-1$ años
+después del año de $t_0$. Su nominal de mercado $N_{r,k}$ está en UF en los roles UF y en pesos en el rol en pesos. Su
+cronograma por unidad de nominal es $f_{r,k,j}$, mensual, desde la tabla de desarrollo ponderada por nominal. Con la
+tasa $y$ del nodo DV01 de su duración ($D<2\to2$, $D<5\to5$, $D<8\to8$, resto $\to10$):
+
+$$P=\sum_{j}f_j(1+y)^{-\tau_j},\qquad D=\frac1P\sum_j\tau_jf_j(1+y)^{-\tau_j-1}.$$
+
+La tenencia de cada fondo por peldaño es $h=\text{aum}/(P\,u)$, con $u$ la UF en los roles UF y 1 en pesos. El
+cronograma de un bono amortizable se divide por su saldo vigente para quedar por unidad de stock en circulación.
+
+**CFI.** El nemotécnico `nemo_cfi` (CFI) es RFC pero no es un bono de la escalera: queda fuera de ella, no se compra
+ni se vende, cuenta dentro de RFC para los pesos, la duración y el DV01, y rinde
+$$V^{CFI}_t=V^{CFI}_{t-1}\,\big(1-D^{CFI}\,\Delta y_t\cdot10^{-4}\big)\,\frac{UF_t}{UF_{t-1}},$$
+con $\Delta y$ la variación del nodo DV01 de su duración en la curva de su `id_curva` y el reajuste UF solo si esa
+curva es UF. En el reportafoleo de los FFGG, el objetivo RFC de la escalera es el objetivo RFC menos el CFI.
+
+**Motor de emisiones.** El monto emitido por tipo de activo $c$ (RFG, RFC) y tramo $j$ de los índices (por plazo al
+vencimiento, hoja `tramos_indice`) es el aumento del stock total del tramo en el año, en UF:
+$E_{s,c,j}=\max(\text{stock}_{s,c,j}-\text{stock}_{s-1,c,j},0)$, con el stock de `stock_tramo` en US\$ Mill.
+llevado a UF con el dólar y la UF de cada diciembre. Por tipo y tramo, $\ln E_s=a+b\ln E_{s-1}+\varepsilon_s$ en
+los años con monto positivo. En la simulación el monto sigue una tendencia que crece a $g$ = `g_emision` con un desvío
+AR(1) del log: $E_{Y,c,j}=E_{0,c,j}(1+g)^{t}\,e^{d_{t,c,j}}$, $d_t=b\,d_{t-1}+\varepsilon_t$, con $\varepsilon$ el
+vector de residuos de un año sorteado y $E_0$ el promedio de los tres últimos años. Dentro de cada tipo y tramo, el monto se reparte a prorrata de los bonos emitidos en un año sorteado $s$ (los
+aumentos del stock por nemotécnico entre diciembres), con su tabla corrida $Y-s$ años; si ese año no emitió en el
+tramo, se usa la composición de toda la muestra. En los escenarios de crecimiento (notebook 03) $g$ toma 1%, 3% y 6%;
+en el de calce (este notebook) el monto por tipo es el que deja el stock en la demanda AFP sobre $\theta_c$ y se
+reparte por tramo según $E_0$.
+''')
+nb.co('''
+cls = bo.clasificar(stk['nemotecnico'].unique(), act, mapa, N['prefijos_nemo'], des)
+KM = int(par['madurez_max_anios'])
+nemo_cfi = par['nemo_cfi']
+N0, C0, Ca0, V0 = bo.escalera_t0(cls, des, stk, act.query('nemotecnico != @nemo_cfi'), fxm['UF'], t0, KM)
+anios_h = list(range(int(pd.to_datetime(stk['fecha']).dt.year.min()) + 1, t0.year))
+TRM = N['tramos_indice']
+J = int(TRM['tramo'].max())
+tr_e = bo.tramo_peldanio(TRM, KM)
+emi_h = bo.emitidos(stk, cls, fxm['UF'], anios_h)
+ns_e, ps_e, pa_e = bo.perfiles_emision(emi_h, des, tr_e, anios_h, KM)
+tot_e, res_e, beta_e, E0_e = bo.ar1_emision(stt, fxm, anios_h, J)
+cfi_v, cfi_D, cfi_rol, cfi_nod, cfi_uf = dt.cfi_t0(act, nemo_cfi, mapa, ROLES, CORTES)
+niv0 = niv.loc[t0].to_numpy().reshape(len(CURV), len(NOD))
+P0, D0, y0, Cx0 = bo.revalorizar(C0[None].astype(np.float32), niv0[None, :3], NOD, KM, t0.month - 1, np.full((1, len(N0)), 5.0))
+P0, D0 = P0[0], D0[0]
+u0 = np.where(np.repeat([r_.endswith('uf') for r_ in bo.ROLES], KM), uf0, 1.0)
+mv0 = N0 * P0 * u0
+rol_s = np.repeat(np.arange(3), KM)
+esc_t0 = pd.DataFrame({'rol': bo.ROLES,
+                       'stock (US$ Mill.)': [musd(mv0[rol_s == r_].sum()) for r_ in range(3)],
+                       'AFP (US$ Mill.)': [musd(V0[:, rol_s == r_].sum()) for r_ in range(3)],
+                       'duración mercado': [np.average(D0[rol_s == r_], weights=mv0[rol_s == r_]) for r_ in range(3)],
+                       'duración AFP': [np.average(D0[rol_s == r_], weights=V0[:, rol_s == r_].sum(0) + 1e-12) for r_ in range(3)],
+                       'nemotécnicos vigentes': [int(stk.merge(cls.drop_duplicates('nemotecnico'), on='nemotecnico').query('rol == @r_').shape[0]) for r_ in bo.ROLES]}).set_index('rol')
+esc_t0['participación AFP (%)'] = esc_t0['AFP (US$ Mill.)'] / esc_t0['stock (US$ Mill.)'] * 100
+esc_t0.loc['total'] = [esc_t0['stock (US$ Mill.)'].sum(), esc_t0['AFP (US$ Mill.)'].sum(), np.average(D0, weights=mv0), np.average(D0, weights=V0.sum(0) + 1e-12),
+                       esc_t0['nemotécnicos vigentes'].sum(), V0.sum() / mv0.sum() * 100]
+ar1_tab = pd.DataFrame({'a': beta_e[..., 0].ravel(), 'b': beta_e[..., 1].ravel(), 'σ(ε)': np.nanstd(np.where(res_e != 0, res_e, np.nan).reshape(len(res_e), -1), 0, ddof=1),
+                        'E último año (US$ Mill.)': musd(tot_e[-1].ravel() * uf0), 'E0 (US$ Mill.)': musd(E0_e.ravel() * uf0)},
+                       index=pd.MultiIndex.from_product([['RFG', 'RFC'], range(1, J + 1)], names=['tipo', 'tramo']))
+cat_s = np.repeat([0 if c_ == 'RFG' else 1 for c_ in bo.CAT_ROL], KM)
+theta_t0 = np.array([V0[:, cat_s == 0].sum() / mv0[cat_s == 0].sum(), (V0[:, cat_s == 1].sum() + cfi_v.sum()) / mv0[cat_s == 1].sum()])
+cfi_tab = pd.DataFrame({'CFI (US$ Mill.)': musd(cfi_v), '% de la RFC del fondo': cfi_v / act.query('categoria == "RFC"').groupby('fondo')['aum'].sum().reindex(nm.FONDOS).to_numpy() * 100},
+                       index=nm.FONDOS).T.assign(duración=cfi_D)
+esc_t0.to_csv(f'{R}/outputs/tablas/r_escalera_t0.csv')
+ar1_tab.to_csv(f'{R}/outputs/tablas/r_emisiones_ar1.csv')
+cfi_tab.to_csv(f'{R}/outputs/tablas/r_cfi_t0.csv')
+fig, axs = plt.subplots(1, 2, figsize=(14, 3.8))
+kk = np.arange(1, KM + 1)
+for r_ in range(3):
+    axs[0].bar(kk + (r_ - 1) * 0.28, musd(mv0[rol_s == r_]), width=0.28, color=gr.SERIES[r_], alpha=0.35)
+    axs[0].bar(kk + (r_ - 1) * 0.28, musd(V0[:, rol_s == r_].sum(0)), width=0.28, color=gr.SERIES[r_], label=bo.ROLES[r_])
+axs[0].set(title='Escalera al t0: stock (claro) y tenencia AFP (oscuro) por años al vencimiento (US$ Mill.)', xlabel='peldaño k (años)', xlim=(0, 32))
+axs[0].legend(fontsize=7)
+gr.miles(axs[0])
+for c_ in range(2):
+    axs[1].plot(anios_h, musd(tot_e[:, c_].sum(-1) * uf0), color=gr.SERIES[c_], marker='o', ms=3, label=['RFG', 'RFC'][c_])
+    axs[1].stackplot(anios_h, *musd(tot_e[:, c_].T * uf0), colors=gr.AZULES[1:J + 1] if c_ == 0 else [gr.SERIES[1]] * J, alpha=0.12)
+axs[1].set(title='Emisión anual real = Δ stock por tramo (US$ Mill. de t0)')
+axs[1].legend(fontsize=7)
+gr.miles(axs[1])
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_escalera_t0.png')
+est = dt.estado_inicial(pob, COH, uf0)
+del pob
+val_pob = (pd.DataFrame({'ffgg': dt.etiqueta_t0(COH), 'no_pensionados': est['n_nj'].sum(1), 'pensionados_rp': est['n_rp'].sum(1),
+                         'aum_poblacion': musd(est['B_nj'].sum((1, 2)) + est['B_rp'].sum((1, 2)))})
+           .groupby('ffgg').sum()
+           .assign(aum_bucket=musd(aub.set_index('bucket')['aum']),
+                   dif_pct=lambda df_: (df_['aum_poblacion'] / df_['aum_bucket'] - 1) * 100))
+val_pob.index = nm.ETAPAS
+val_pob.to_csv(f'{R}/outputs/tablas/r_poblacion_ffgg.csv')
+cat0 = act.groupby('categoria')['aum'].sum().reindex(nm.CATEGORIAS).fillna(0.0)
+swc, ndc = dt.derivados_t0(swp, ndf, CORTES, fxm)
+h_mf = ndc['cob_clp'].sum() / cat0[nm.RVE + nm.RFE].sum()
+W_mf = dt.composicion_mf(act)
+a0_mf = (act.query('categoria not in @nm.RFL').pivot_table(index='fondo', columns='categoria', values='aum', aggfunc='sum')
+         .reindex(index=nm.FONDOS, columns=nm.CATEGORIAS).fillna(0.0).to_numpy())
+L_mf = N['limites_mf'].pivot_table(index='limite', columns='fondo', values='valor')[nm.FONDOS].T
+chequeo = (W_mf.assign(RV=lambda df_: df_[nm.RV].sum(axis=1), extranjero=lambda df_: df_[nm.RVE + nm.RFE].sum(axis=1),
+                       estatales=lambda df_: df_['RFG'], alternativos=lambda df_: df_['AA'])
+           [['RV', 'extranjero', 'estatales', 'alternativos']].join(L_mf[['rv_min', 'rv_max', 'extranjero_max', 'estatales_max', 'alternativos_max']])
+           .assign(cumple=lambda df_: df_['RV'].between(df_['rv_min'], df_['rv_max']) & (df_['extranjero'] <= df_['extranjero_max'])
+                   & (df_['estatales'] <= df_['estatales_max']) & (df_['alternativos'] <= df_['alternativos_max'])))
+W_mf.to_csv(f'{R}/outputs/tablas/r_composicion_mf.csv')
+dur_f = np.array([(V0[f_] * D0).sum() / V0[f_].sum() for f_ in range(5)])
+dv_rfl_f = (V0 * D0).sum(1)
+rfe_f = a0_mf[:, [nm.CATEGORIAS.index(c_) for c_ in nm.RFE]].sum(1)
+dvn = swc.pivot_table(index='moneda', columns='nodo', values='dv01_mon', aggfunc='sum').reindex(index=['CLP', 'USD'], columns=range(len(NOD))).fillna(0.0)
+mtm0 = swc.groupby('moneda')['mtm_clp'].sum().reindex(['CLP', 'USD'])
+reparto = np.stack([dv_rfl_f / dv_rfl_f.sum(), rfe_f / rfe_f.sum()], 1)
+dv0_mf = reparto[:, :, None] * dvn.to_numpy()[None]
+mtm0_mf = reparto * np.array([mtm0['CLP'], mtm0['USD'] / usd0])[None]
+libro0 = pd.DataFrame({**{f'DV01 nodo {k_:g}a (US$ Mill./pb)': [musd(dvn.loc['CLP', j_]), dvn.loc['USD', j_] / 1e6] for j_, k_ in enumerate(NOD)},
+                       'MtM (US$ Mill.)': musd(mtm0).to_numpy(), 'nominal (US$ Mill.)': musd(swc.groupby('moneda')['nominal_clp'].sum()).reindex(['CLP', 'USD']).to_numpy(),
+                       'contratos': swc.groupby('moneda').size().reindex(['CLP', 'USD']).astype(float).to_numpy()}, index=['CLP', 'USD'])
+libro0['DV01 total (US$ Mill./pb)'] = libro0.filter(like='nodo').sum(axis=1)
+libro0.loc['NDF'] = [np.nan] * len(NOD) + [musd(ndc['mtm_clp'].sum()), musd(ndc['cob_clp'].sum()), float(len(ndc)), np.nan]
+resumen.update(aum_t0=float(musd(cat0.sum())), h_mf=float(h_mf), dv01_usd0=float(libro0.loc['USD', 'DV01 total (US$ Mill./pb)']),
+               dv01_clp0=float(libro0.loc['CLP', 'DV01 total (US$ Mill./pb)']), mtm_usd0=float(libro0.loc['USD', 'MtM (US$ Mill.)']),
+               mtm_clp0=float(libro0.loc['CLP', 'MtM (US$ Mill.)']), ndf_cob0=float(musd(ndc['cob_clp'].sum())),
+               n_afiliados=float(est['n_nj'].sum() + est['n_rp'].sum()), dur_rfl_afp=float(esc_t0.loc['total', 'duración AFP']),
+               dur_rfl_mkt=float(esc_t0.loc['total', 'duración mercado']), part_afp_t0=float(esc_t0.loc['total', 'participación AFP (%)']),
+               stock_rfl_t0=float(esc_t0.loc['total', 'stock (US$ Mill.)']), ar1_b=ar1_tab.groupby(level=0)['b'].mean().to_dict(),
+               ar1_sd=ar1_tab.groupby(level=0)['σ(ε)'].mean().to_dict(), anios_muestra_emision=[anios_h[0], anios_h[-1]],
+               cfi_t0=float(musd(cfi_v.sum())), cfi_D=cfi_D,
+               part_afp_rol=esc_t0['participación AFP (%)'].iloc[:3].to_dict())
+display(esc_t0.round(2)); display(ar1_tab.round(3)); display(cfi_tab.round(2)); display(val_pob.round(1)); display((W_mf * 100).round(1)); display(chequeo.round(3))
+libro0.round(1)
+''')
+nb.md(r'''
+### 1.4 Normativa FFGG y calibración
+
+- **Bandas, topes, cobertura, corredor y LED** por $q$ desde `limites_parametros.xlsx`.
+- **Benchmark RFL.** Duración de mercado de la escalera (MF y E1–E5) o centro del corredor (E6–E10), sobre las curvas
+  de cada categoría; la RFG pondera las curvas UF y pesos por su participación en el stock. La RFE del benchmark usa
+  la duración de su índice y la física la de `activos`.
+- **Regla de garantía (swaps USD).** `regla_garantia` fija qué se vende primero para postear: RFL con duración < 5 en E6–E10 y en
+  D–E; RVE en E1–E5 y en A–C; luego el otro balde y, si no alcanza, el resto de la cartera a prorrata.
+- **Calibración demográfica.** $\lambda$ y $\pi^{RV}$ salen de `pensiones`; $\phi$ iguala el flujo neto simulado de 12
+  meses al observado en `flujos`.
+- **Derivados del $t_0$.** $h^{MF}$ = cobertura NDF / (RVE + RFE). El libro de swaps se reparte entre fondos: el CLP
+  por el DV01 RFL de cada fondo y el USD por su RFE. Cada contrato va al nodo de su duración $|\text{dv01}|\cdot10^4$.
+''')
+nb.co('''
+W_q = N['bandas_q'].pivot(index='q', columns='categoria', values='w')[nm.CATEGORIAS].to_numpy()
+lo_q, hi_q, G_q, g_q = rb.limites_ffgg(N['bandas_q'], nm.topes_q(N['topes_anexo2']))
+lo_mf, hi_mf, G_mf, g_mf = rb.limites_mf(N['limites_mf'])
+corr_q = nm.corredor_q(N['corredor_duracion'])
+D_rfe_fis, D_rfe_ind = dt.duracion_rfe(act, ind, t0)
+regla = (N['regla_garantia'].set_index('grupo').loc[nm.FONDOS + nm.ETAPAS, ['primero', 'segundo']]
+         .apply(lambda df_: df_.map(mo.BALDES.index)).to_numpy())
+cart = dict(W_mf=W_mf.to_numpy(), a0_mf=a0_mf, V0_mf=V0, h_mf=h_mf, c=rb.costos(N['costos_transaccion']), gamma=par['gamma_rebalanceo'],
+            lo_mf=lo_mf, hi_mf=hi_mf, G_mf=G_mf, g_mf=g_mf, W_q=W_q, lo_q=lo_q, hi_q=hi_q, G_q=G_q, g_q=g_q,
+            H_qm=nm.cobertura_benchmark_matriz(N['cobertura_benchmark'], fechas), Lmin_qm=nm.cobertura_minima_matriz(N['cobertura_minima'], fechas),
+            dv0_mf=dv0_mf, mtm0_mf=mtm0_mf, tc0=usd0, D_rfe_fis=D_rfe_ind if par['rfe_cuadre_dv01'] == 1 else D_rfe_fis, D_rfe_ind=D_rfe_ind, corr_q=corr_q, regla=regla,
+            costo_ndf=par['costo_ndf_pb'] / 1e4, led_q=nm.led_q(N['otros_limites_ffgg']), led_mf=nm.led_mf(N['limites_mf']),
+            escalera=dict(N=N0, C=C0, Ca=Ca0, L0=niv0[:3], uf0=uf0, plazos=NOD, cortes=CORTES, K=KM, ns=ns_e, ps=ps_e, pa=pa_e, res=res_e, E0=E0_e, g=par['g_emision'], tr=tr_e, b=beta_e[..., 1]),
+            cfi=dict(v0=cfi_v, D=cfi_D, rol=cfi_rol, nodo=cfi_nod, uf=bool(cfi_uf)))
+anios = list(range(t0.year, tf.year + 1))
+demo = dm.tablas(usuario('mortalidad'), anios, par['i_rp'])
+demo['ingresos_mes'], demo['perfil'] = dm.ingresos(usuario('wpp'), fechas, COH, par)
+pen_r = (pen.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).set_index('fecha').join(fxm['UF']).iloc[-12:]
+         .assign(programado=lambda df_: df_['programado'] * uf0 / df_['UF'], vitalicia=lambda df_: df_['vitalicia'] * uf0 / df_['UF']))
+nf_obs = (fl.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).groupby('fecha')['flujo'].sum().to_frame('flujo')
+          .join(fxm['UF']).iloc[-12:].pipe(lambda df_: (df_['flujo'] * uf0 / df_['UF']).mean()))
+lam, pi_rv = dm.calibrar_pagos(est, pen_r['programado'].mean(), pen_r['vitalicia'].mean(), demo['a_rp'], fechas, COH, par)
+demo.update(uf0=uf0, lagunas_uf=par['aporte_lagunas_mensual'] / fxm.loc['2026-05-31', 'UF'], lam=lam, factor_aportes=1.0,
+            cot=nm.tasas_cotizacion(N['cotizacion'], fechas))
+P = dict(par.to_dict(), pi_rv=pi_rv)
+D_rfe_sim = D_rfe_ind if par['rfe_cuadre_dv01'] == 1 else D_rfe_fis
+merc = rt.Mercado(fac, CURV, NOD, CORTES, niv0, par['cob_aa'], D_rfe_sim, D_rfe_ind)
+r_ini = r_mf_h.loc[t0, ['A', 'E']].to_numpy()
+rng_c = np.random.default_rng(1)
+s_c = mo.simular(est, fechas[:13], m_conv, rt.simular_factores(cop_r, 100, 12, rng_c), merc, cart, demo, P, cop_p, r_ini, rng_c, [])
+nf_mod, ap_mod = s_c['nf_mf'][0].sum(-1).mean(), s_c['aporte'].mean()
+demo['factor_aportes'] = 1 + (nf_obs - nf_mod) / ap_mod
+del s_c
+calib = pd.Series({'lambda (pago RP)': lam, 'pi_RV': pi_rv, 'phi (factor de aportes)': demo['factor_aportes'],
+                   'pago RP observado (US$ Mill./mes)': musd(pen_r['programado'].mean()), 'prima RV observada (US$ Mill./mes)': musd(pen_r['vitalicia'].mean()),
+                   'flujo neto observado (US$ Mill./mes)': musd(nf_obs), 'flujo neto modelo sin phi': musd(nf_mod),
+                   'h MF (cobertura NDF / RVE + RFE)': h_mf, 'duración física RFE (años)': float(np.average(D_rfe_fis, weights=cat0[nm.RFE])),
+                   'duración índice RFE (años)': float(np.average(D_rfe_ind, weights=cat0[nm.RFE])),
+                   'duración RFL AFP (años)': esc_t0.loc['total', 'duración AFP'], 'duración RFL mercado (años)': esc_t0.loc['total', 'duración mercado']})
+calib.to_csv(f'{R}/outputs/tablas/r_calibracion.csv')
+pd.to_pickle(dict(est=est, fechas=fechas, m_conv=m_conv, merc=merc, cart=cart, demo=demo, P=P, cop_p=cop_p, cop_r=cop_r, r_ini=r_ini,
+                  corr_q=corr_q, uf0=uf0, usd0=usd0, theta=theta_t0), f'{R}/data/interim/modelo.pkl')
+resumen.update(lam=float(lam), pi_rv=pi_rv, phi=float(demo['factor_aportes']), nf_obs=float(musd(nf_obs)),
+               dur_rfe_fis=float(calib['duración física RFE (años)']), dur_rfe_bm=float(calib['duración índice RFE (años)']))
+display(pd.DataFrame(corr_q[[1 + 4 * 5 * k_ for k_ in range(8)]], columns=['dur_min', 'dur_max']).dropna())
+calib.to_frame('valor')
+''')
+
+# ======================================================== 2. simulacion
+nb.md(r'''
+## 2. Simulación con la emisión de calce
+
+Se corren $n$ trayectorias desde el 30-11-2026 hasta `fecha_fin` (diciembre de 2100), para los MF y los FFGG con costo,
+con la emisión de calce ($\theta$ del $t_0$). El programa lineal de la RFL sobre la escalera se resuelve en la
+conversión y en cada diciembre, para cada trayectoria. Las trayectorias se reparten en `bloques_simulacion` bloques con semillas independientes
+(`SeedSequence(semilla).spawn`) que corren en paralelo en `procesos` núcleos (0 = todos), de modo que el resultado no
+depende del número de núcleos. Las salidas quedan en `data/interim/sim.npz`; el notebook 03 las usa como su escenario
+de calce.
+''')
+nb.co('''
+n = int(par['n_trayectorias'])
+md = [m for m in range(T + 1) if fechas[m].month == 12 and fechas[m].year >= tc.year]
+meses_lp = [m_conv] + md
+procesos = int(par['procesos']) or os.cpu_count()
+t_ = time.time()
+sim = mo.simular_paralelo(est, fechas, m_conv, cop_r, merc, dict(cart, escalera=dict(cart['escalera'], theta=theta_t0)), demo, P, cop_p, r_ini, meses_lp,
+                          n, int(par['bloques_simulacion']), procesos)
+np.savez(f'{R}/data/interim/sim.npz', **sim)
+print(f'{n} trayectorias × {T} meses en {time.time() - t_:.0f} s con {procesos} procesos; salidas: ' + ', '.join(f'{k}{tuple(v.shape)}' for k, v in sim.items() if hasattr(v, 'shape')))
+defl = sim['uf'] / uf0 * usd0 * 1e6
+anios_dic = [fechas[m].year for m in md]
+dfl = defl[:, md]
+A_d = {r_: g_('A', r_)[:, md] / dfl[..., None] for r_ in REG}
+etq = [f'dic-{y % 100:02d}' if y < 2100 else f'dic-{y}' for y in anios_dic]
+sel = [f'dic-{y % 100:02d}' if y < 2100 else f'dic-{y}' for y in [2027, 2028, 2029, 2030, 2032, 2035, 2040, 2045, 2050, 2060, 2070, 2080, 2090, 2100]]
+def pct(a_):
+    return pd.DataFrame({'p5': np.percentile(a_, 5, axis=0), 'p50': np.percentile(a_, 50, axis=0), 'p95': np.percentile(a_, 95, axis=0)})
+''')
+
+# ======================================================== 3. puente y conversion
+nb.md(r'''
+## 3. Puente a marzo de 2027 y conversión
+
+Los traspasos de la conversión por categoría son
+$\Delta_k=\sum_\ell A_\ell w^\star_k(q_\ell)-\sum_fA_fw_{f,k}$, y su costo es $\sum_kc_k|\Delta_k|$.
+''')
+nb.co('''
+a_mfc = sim['A_mf'][0, :, m_conv] / defl[:, [m_conv]]
+puente = pct(a_mfc)
+puente.index = nm.FONDOS
+puente.insert(0, 't0', np.median(sim['A_mf'][0, :, 0] / defl[:, [0]], 0))
+puente.loc['Total'] = [np.median(sim['A_mf'][0, :, 0].sum(1) / defl[:, 0]), *np.percentile(a_mfc.sum(1), [5, 50, 95])]
+comp = {'aportes': sim['aporte'], 'pago RP': -sim['pago_rp'][0], 'prima RV': -sim['prima_rv'][0], 'herencias': -sim['saldo_muerte'][0]}
+flujos_puente = pd.Series({k: np.median((v[:, :m_conv] / defl[:, 1:m_conv + 1]).sum(1)) for k, v in comp.items()}
+                          | {'flujo neto': np.median((sim['nf_mf'][0, :, :m_conv].sum(-1) / defl[:, 1:m_conv + 1]).sum(1)),
+                             'cambio de fondo bruto': np.median((np.abs(sim['sw'][0, :, :m_conv]).sum(-1) / 2 / defl[:, 1:m_conv + 1]).sum(1))})
+conv = pd.concat({'MF': pct(sim['ten_mf_conv'][0] / defl[:, [m_conv]])['p50'], 'FFGG': pct(sim['ten_fg_conv'][0] / defl[:, [m_conv]])['p50'],
+                  'traspaso': pct(sim['conversion'][0] / defl[:, [m_conv]])}, axis=1)
+conv.index = nm.CATEGORIAS
+fg_conv = pct(sim['A_fg'][0, :, m_conv] / defl[:, [m_conv]])
+fg_conv.index = nm.ETAPAS
+puente.to_csv(f'{R}/outputs/tablas/r_puente.csv')
+conv.to_csv(f'{R}/outputs/tablas/r_conversion.csv')
+fg_conv.to_csv(f'{R}/outputs/tablas/r_ffgg_conversion.csv')
+resumen.update(aum_mar27=float(puente.loc['Total', 'p50']), aum_mar27_p5=float(puente.loc['Total', 'p5']), aum_mar27_p95=float(puente.loc['Total', 'p95']),
+               nf_puente=float(flujos_puente['flujo neto']), sw_puente=float(flujos_puente['cambio de fondo bruto']),
+               costo_conv=float(np.median(sim['costo_conv'][0] / defl[:, m_conv])),
+               conv_bruto=float(np.median(np.abs(sim['conversion'][0]).sum(1) / defl[:, m_conv]) / 2),
+               conv=conv['traspaso']['p50'].to_dict())
+display(puente.round(0)); display(flujos_puente.round(0).to_frame('dic-26 a mar-27 (US$ Mill., mediana)')); display(fg_conv.round(0))
+fig, ax = plt.subplots(figsize=(10, 3.8))
+xk = np.arange(len(nm.CATEGORIAS))
+tr_ = conv['traspaso']
+ax.bar(xk, tr_['p50'], color=np.where(tr_['p50'] > 0, gr.SERIES[0], gr.SERIES[1]))
+ax.errorbar(xk, tr_['p50'], yerr=[tr_['p50'] - tr_['p5'], tr_['p95'] - tr_['p50']], fmt='none', color=gr.TINTA, lw=1, capsize=3)
+ax.axhline(0, color=gr.TINTA2, lw=0.8)
+ax.set_xticks(xk, nm.CATEGORIAS)
+ax.set(title='Traspaso de la conversión al 31-03-2027: FFGG − MF (US$ Mill., mediana y p5–p95)')
+gr.miles(ax)
+gr.guardar(fig, f'{R}/outputs/figuras/r_conversion.png')
+conv.round(0)
+''')
+
+# ======================================================== 4. diciembres
+nb.md(r'''
+## 4. AUM en cada diciembre
+
+Ambos regímenes descuentan los costos de transar (reportafoleo, cambio de fondo, NDF, forwards UF, swaps y conversión).
+La diferencia entre FFGG y MF recoge la asignación que cada uno logra, el cambio de fondo y los costos.
+''')
+nb.co('''
+aum_tab = pd.DataFrame({**{f'{r_} p50': np.median(A_d[r_].sum(-1), 0) for r_ in REG},
+                        'FFGG / MF con costo − 1 (%)': np.median(A_d['FFGG con costo'].sum(-1) / A_d['MF con costo'].sum(-1) - 1, 0) * 100}, index=etq)
+aum_tab.to_csv(f'{R}/outputs/tablas/r_aum_diciembres.csv')
+pd.DataFrame(np.median(A_d['FFGG con costo'], 0), index=etq, columns=nm.ETAPAS).to_csv(f'{R}/outputs/tablas/r_aum_ffgg_etiqueta.csv')
+pd.DataFrame(np.median(A_d['MF con costo'], 0), index=etq, columns=nm.FONDOS).to_csv(f'{R}/outputs/tablas/r_aum_mf_fondo.csv')
+resumen.update(aum_dic27={r_: float(aum_tab.loc['dic-27', f'{r_} p50']) for r_ in REG},
+               aum_dic50={r_: float(aum_tab.loc['dic-50', f'{r_} p50']) for r_ in REG},
+               aum_dic80={r_: float(aum_tab.loc['dic-80', f'{r_} p50']) for r_ in REG},
+               aum_fin={r_: float(aum_tab.iloc[-1][f'{r_} p50']) for r_ in REG},
+               fg_vs_mf_dic50=float(aum_tab.loc['dic-50', 'FFGG / MF con costo − 1 (%)']))
+fig, axs = plt.subplots(1, 2, figsize=(14, 4))
+for r_ in RC:
+    gr.abanico(axs[0], anios_dic, A_d[r_].sum(-1), COL[r_], LAB[r_], bandas=((5, 95),))
+axs[0].set(title='AUM total en cada diciembre (US$ Mill. reales de t0)')
+axs[0].legend(fontsize=7)
+gr.miles(axs[0])
+axs[1].stackplot(anios_dic, np.median(A_d['FFGG con costo'], 0).T, labels=nm.ETAPAS, colors=(gr.SERIES + gr.AZULES)[:10])
+axs[1].set(title='AUM por FFGG (mediana)')
+axs[1].legend(ncol=5, fontsize=7)
+gr.miles(axs[1])
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_aum.png')
+aum_tab.loc[sel].round(1)
+''')
+
+# ======================================================== 5. rebalanceo
+nb.md(r'''
+## 5. Reportafoleo: turnover, costos y desvío respecto del objetivo
+
+Desde abril de 2027 se comparan, para los dos regímenes:
+
+- **Turnover** del reportafoleo de diciembre (y de la conversión): $\tfrac12\big(\sum_{k\notin RFL}|\Delta a_k|+\sum_s|\Delta x_s|\big)$,
+  con $x_s$ la tenencia por peldaño de la escalera, sobre el AUM medio del año.
+- **Costos** en pb anuales del AUM: reportafoleo (clases agregadas y RFL), cambio de fondo (solo MF), renovación NDF,
+  swaps (cierre y apertura del enganche) y renovación de los forwards UF.
+- **Desvío respecto del objetivo:** $\tfrac12\lVert w-t\rVert_1$ a fin de mes, ponderado por AUM. Entre diciembres la
+  cartera deriva con los retornos, los flujos prorrateados y el cambio de $w^\star(q)$ de cada trimestre.
+''')
+nb.co('''
+v = np.arange(T) >= m_conv
+dm_ = defl[:, 1:][:, v]
+rot = {r_: g_('rot', r_)[:, v] / dm_ for r_ in REG}
+A_m = {r_: g_('A', r_)[:, 1:][:, v].sum(-1) / dm_ for r_ in REG}
+cst = {r_: g_('costo', r_)[:, v] / dm_[..., None] for r_ in REG}
+w_desv = {r_: (g_('desv', r_)[:, v] * g_('A', r_)[:, 1:][:, v]).sum(-1) / g_('A', r_)[:, 1:][:, v].sum(-1) for r_ in REG}
+anios_v = v.sum() / 12
+reb = pd.DataFrame({r_: {'turnover anual (% AUM)': np.median(rot[r_].sum(1) / A_m[r_].mean(1) / anios_v) * 100,
+                         **{f'costo {c_} (pb/año)': np.median(cst[r_][..., j_].sum(1) / A_m[r_].sum(1)) * 12e4 for j_, c_ in enumerate(mo.COSTOS)},
+                         'desvío medio del objetivo (pp)': np.median(w_desv[r_].mean(1)) * 100,
+                         'desvío p95 (pp)': np.median(np.percentile(w_desv[r_], 95, axis=1)) * 100} for r_ in REG}).T
+reb['costo total (pb/año)'] = reb[[f'costo {c_} (pb/año)' for c_ in mo.COSTOS]].sum(axis=1)
+reb.to_csv(f'{R}/outputs/tablas/r_rebalanceo.csv')
+resumen.update(rebalanceo=reb.to_dict(orient='index'), costo_conv_pb=float(np.median(sim['costo_conv'][0] / sim['A_mf'][0, :, m_conv].sum(1)) * 1e4))
+fig, axs = plt.subplots(1, 3, figsize=(16, 3.8))
+anio_v = fechas[1:][v].year.to_numpy()
+for r_ in RC:
+    axs[0].plot(anios_dic, [np.median(rot[r_][:, anio_v == y].sum(1) / A_m[r_][:, anio_v == y].mean(1)) * 100 for y in anios_dic], color=COL[r_], label=LAB[r_])
+    axs[1].plot(anios_dic, [np.median(w_desv[r_][:, anio_v == y].mean(1)) * 100 for y in anios_dic], color=COL[r_], label=LAB[r_])
+    axs[2].plot(anios_dic, [np.median(cst[r_][:, anio_v == y].sum((1, 2)) / A_m[r_][:, anio_v == y].mean(1)) * 1e4 for y in anios_dic], color=COL[r_], label=LAB[r_])
+axs[0].set(title='Turnover anual del reportafoleo (% del AUM medio)')
+axs[1].set(title='Desvío medio del objetivo, ½‖w − t‖₁ (pp)')
+axs[2].set(title='Costo total de transar en el año (pb del AUM medio)')
+axs[0].legend(fontsize=7); axs[1].legend(fontsize=7); axs[2].legend(fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_rebalanceo.png')
+reb.round(2)
+''')
+
+# ======================================================== 6. flujos anuales
+nb.md(r'''
+## 6. Flujos anuales por categoría
+
+Compras netas del año en US\$ Mill. reales de $t_0$, por grupo de activos y régimen. Los componentes son:
+
+- **flujo neto:** el flujo demográfico y la caja (cupones, vencimientos, P&L NDF y de los forwards UF, garantía
+  devuelta, MtM USD cobrado, liquidación de swaps CLP)
+  prorrateados antes de los retornos;
+- **cambio de fondo:** solo MF;
+- **reportafoleo:** diciembre y conversión;
+- **garantía:** ventas para postear garantía según `regla_garantia`.
+
+Los cupones y vencimientos no son ventas: la RFL los paga a caja y vuelven como flujo neto.
+''')
+nb.co('''
+anio_t = fechas[1:].year.to_numpy()
+desde = np.arange(T) >= m_conv
+def anual(a_):
+    \"\"\"Suma por anio calendario (desde abril de 2027) sobre el eje temporal 1.\"\"\"
+    return np.stack([a_[:, (anio_t == y) & desde].sum(1) for y in anios_dic], 1)
+f_ = {r_: g_('flujo', r_) / defl[:, 1:, None, None] for r_ in REG}
+Y_ = {r_: anual(f_[r_]) for r_ in REG}
+GRUPOS = {'RV nacional': ['RVN'], 'RV extranjera': nm.RVE, 'RF local': nm.RFL, 'RF extranjera': nm.RFE, 'Alternativos': ['AA'], 'IIF': ['IIF']}
+ig = {g: [nm.CATEGORIAS.index(c) for c in cs] for g, cs in GRUPOS.items()}
+filas = []
+for g, ii in ig.items():
+    for r_ in REG:
+        tot = Y_[r_][:, :, ii].sum((-1, -2))
+        filas.append(pd.DataFrame({'grupo': g, 'regimen': r_, 'anio': anios_dic, 'p5': np.percentile(tot, 5, 0), 'p50': np.median(tot, 0), 'p95': np.percentile(tot, 95, 0)}))
+flujos_an = pd.concat(filas)
+flujos_an.to_csv(f'{R}/outputs/tablas/r_flujos_anuales.csv', index=False)
+fig, axs = plt.subplots(2, 2, figsize=(14, 7.5), sharex=True)
+for ax, g in zip(axs.ravel(), ['RV extranjera', 'RF local', 'RF extranjera', 'IIF']):
+    for r_ in RC:
+        gr.abanico(ax, anios_dic, Y_[r_][:, :, ig[g]].sum((-1, -2)), COL[r_], LAB[r_], bandas=((5, 95),))
+    ax.axhline(0, color=gr.TINTA2, lw=0.8)
+    ax.set(title=f'{g}: flujo anual (US$ Mill.)')
+    gr.miles(ax)
+axs[0, 0].legend(fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_flujos_anuales.png')
+comp_an = pd.concat({r_: pd.DataFrame({c_: np.median(Y_[r_][:, :, ig['RF local'], j_].sum(-1), 0) for j_, c_ in enumerate(mo.FLUJOS)},
+                                     index=anios_dic) for r_ in REG}, axis=1)
+comp_an.to_csv(f'{R}/outputs/tablas/r_flujos_componentes.csv')
+display(comp_an.loc[[2028, 2030, 2035, 2040, 2050]].round(0))
+flujos_an.query('anio in [2028, 2030, 2035, 2040, 2050, 2060, 2080, 2100]').pivot_table(index=['grupo', 'regimen'], columns='anio', values='p50').round(0)
+''')
+# ======================================================== 6.1 descomposicion RFL
+nb.md(r'''
+### 6.1 Descomposición del cambio del valor de la RFL
+
+Desde noviembre de 2026, el cambio mensual del valor de la renta fija local (escalera RFG y RFC y el CFI), en US\$
+Mill. reales de $t_0$, se descompone en:
+
+$$\Delta V^{RFL}_t=\underbrace{F^{dem}_t}_{\text{flujo neto}}-\underbrace{\text{Cup}_t}_{\text{cupón}}-\underbrace{\text{Venc}_t}_{\text{vencimiento}}
++\underbrace{\text{CV}_t}_{\text{compra/venta neta}}+\underbrace{\text{Rent}_t}_{\text{rentabilidad}}.$$
+
+- **Flujo neto:** la parte del flujo demográfico (aportes − pagos RP − primas RV − herencias) que el prorrateo asigna a
+  la RFL.
+- **Cupón** y **vencimiento:** pagos de la tabla de desarrollo que salen de la RFL a caja (`pcje_cupon` y
+  `pcje_vencimiento`, este último con las amortizaciones parciales).
+- **Compra/venta neta:** reinversión de la caja (cupones, vencimientos y derivados) en RFL, cambio de fondo,
+  reportafoleo, venta para postear garantía y, en la serie AFP, el traspaso de la conversión del 31-03-2027.
+- **Rentabilidad:** el residuo: valorización por tasas, reajuste UF, revalorización de diciembre, CFI y costos, en
+  términos reales.
+
+La serie **AFP** es la de los MF hasta la conversión y la de los FFGG con costo después; se compara con el
+contrafactual MF con costo. Promedio entre trayectorias (las componentes suman el cambio total).
+''')
+nb.co('''
+anios_d = list(range(fechas[1].year, fechas[-1].year + 1))
+CMP = ['flujo neto', 'cupón', 'vencimiento', 'compra/venta neta', 'rentabilidad']
+I_RFL_ = [nm.CATEGORIAS.index(c_) for c_ in nm.RFL]
+def desc_rfl(k_, v_):
+    \"\"\"Funcion propia: componentes mensuales del cambio del valor RFL (n, T, 5) y el cambio total (n, T), US$ Mill. reales de t0.\"\"\"
+    V_ = sim[f'rfl_{k_}'][v_] / defl
+    fl_ = sim[f'flujo_{k_}'][v_][..., I_RFL_, :].sum((-1, -2)) / defl[:, 1:]
+    fnd_ = sim[f'fnd_{k_}'][v_] / defl[:, 1:]
+    am_ = sim[f'amort_{k_}'][v_] / defl[:, 1:]
+    cp_ = sim[f'cupon_{k_}'][v_] / defl[:, 1:] - am_
+    dV_ = np.diff(V_, axis=1)
+    cv_ = fl_ - fnd_
+    return np.stack([fnd_, -cp_, -am_, cv_, dV_ - fnd_ - cv_ + cp_ + am_], -1), dV_
+dm_, dVm_ = desc_rfl('mf', 0)
+dg_, dVg_ = desc_rfl('fg', 0)
+conv_rfl = sim['rfl_fg'][0][:, m_conv] / defl[:, m_conv] - sim['rfl_mf'][0][:, m_conv] / defl[:, m_conv]
+da_ = np.where((np.arange(T) < m_conv)[None, :, None], dm_, dg_)
+da_[:, m_conv - 1, 3] += conv_rfl
+dVa_ = np.where(np.arange(T)[None] < m_conv, dVm_, dVg_)
+dVa_[:, m_conv - 1] += conv_rfl
+anio_t_ = fechas[1:].year.to_numpy()
+def an_tot(a_):
+    \"\"\"Suma por anio calendario sobre el eje temporal 1, desde diciembre de 2026.\"\"\"
+    return np.stack([a_[:, anio_t_ == y_].sum(1) for y_ in anios_d], 1)
+DESC = {'AFP (MF hasta mar-27, FFGG con costo)': (an_tot(da_), an_tot(dVa_[..., None])[..., 0]), 'MF con costo (contrafactual)': (an_tot(dm_), an_tot(dVm_[..., None])[..., 0])}
+desc_tab = pd.concat({k_: pd.DataFrame(np.c_[x_.mean(0), d_.mean(0)], index=anios_d, columns=CMP + ['cambio total']) for k_, (x_, d_) in DESC.items()}, axis=1)
+desc_tab.to_csv(f'{R}/outputs/tablas/r_descomposicion_rfl.csv')
+BLQ = {'dic-26 a 2030': (2026, 2030), '2031–2040': (2031, 2040), '2041–2060': (2041, 2060), '2061–2100': (2061, 2100)}
+desc_blq = pd.concat({k_: pd.DataFrame({b_: x_.mean(0)[[a_ in range(lo_, hi_ + 1) for a_ in anios_d]].sum(0) for b_, (lo_, hi_) in BLQ.items()}, index=CMP).T
+                      for k_, (x_, d_) in DESC.items()}, axis=1)
+desc_pct = pd.concat({k_: desc_blq[k_].abs().div(desc_blq[k_].abs().sum(axis=1), axis=0) * 100 for k_ in DESC}, axis=1)
+desc_blq.to_csv(f'{R}/outputs/tablas/r_descomposicion_rfl_bloques.csv')
+resumen.update(desc_rfl={b_: desc_blq.loc[b_, 'AFP (MF hasta mar-27, FFGG con costo)'].to_dict() for b_ in BLQ},
+               desc_rfl_pct={b_: desc_pct.loc[b_, 'AFP (MF hasta mar-27, FFGG con costo)'].to_dict() for b_ in BLQ},
+               desc_rfl_conv=float(conv_rfl.mean()))
+COLD = dict(zip(CMP, [gr.SERIES[0], gr.SERIES[3], gr.SERIES[1], gr.SERIES[2], gr.SERIES[6]]))
+fig, axs = plt.subplots(1, 2, figsize=(16, 4.4), sharey=True)
+for ax, (k_, (x_, d_)) in zip(axs, DESC.items()):
+    m_ = x_.mean(0)
+    bp, bn = np.zeros(len(anios_d)), np.zeros(len(anios_d))
+    for j_, c_ in enumerate(CMP):
+        ax.bar(anios_d, np.clip(m_[:, j_], 0, None), bottom=bp, color=COLD[c_], width=0.8, label=c_)
+        ax.bar(anios_d, np.clip(m_[:, j_], None, 0), bottom=bn, color=COLD[c_], width=0.8)
+        bp, bn = bp + np.clip(m_[:, j_], 0, None), bn + np.clip(m_[:, j_], None, 0)
+    ax.plot(anios_d, d_.mean(0), color=gr.TINTA, lw=1.4, label='cambio total')
+    ax.axhline(0, color=gr.TINTA2, lw=0.8)
+    ax.set(title=f'Cambio anual del valor de la RFL: {k_} (US$ Mill., promedio)')
+    gr.miles(ax)
+axs[0].legend(ncol=3, fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_descomposicion_rfl.png')
+display(desc_blq.round(0)); display(desc_pct.round(1))
+desc_tab.loc[[2026, 2027, 2028, 2030, 2035, 2040, 2050, 2075, 2100]].round(0)
+''')
+
+# ======================================================== 8. derivados
+nb.md(r'''
+## 7. Coberturas y derivados: NDF, forwards UF y swaps
+
+Las hojas `swap` y `ndf` traen fecha, moneda, nominales, dv01, tc, mtm y sentido. Los forwards UF/CLP no tienen hoja:
+nacen de la regla.
+
+- **NDF (cobertura USD).** Nocional = cobertura objetivo sobre RVE y RFE, renovado cada mes:
+  $\text{P\&L}=-\text{cob}\cdot r_{tc}$, sin carry.
+- **Forwards UF/CLP (cobertura UF).** En cada reportafoleo se fija el nocional en UF de toda la RFL en UF,
+  $X=\big(\sum_{s\in UF}x_s+\text{CFI}\cdot 1_{UF}\big)/\text{UF}$, y se renueva cada mes sin carry:
+  $\text{P\&L}_t=-X(\text{UF}_t-\text{UF}_{t-1})$, con costo `costo_fwd_uf_pb` por mes sobre el nocional. El forward
+  quita el reajuste de la RFL en UF y no lo compensa con la diferencia de tasas: rinde $-\pi$ sobre el nocional.
+- **Spot de US\$.** Toda compra neta de RVE y RFE que viene de flujos (flujo neto prorrateado, cambio de fondo,
+  reportafoleo y venta por garantía; no la valorización) es compra spot de US\$, más el posteo neto de garantía USD y
+  menos el MtM USD cobrado. Las rotaciones dentro de extranjero se netean.
+- **Fases de la cobertura del benchmark.** Transitorio 1 (abr–sep 2027: RFE cubierta 100% y RVE 4%), transitorio 2
+  (oct 2027–mar 2028: RVE 2%) y permanente desde abr 2028 (RVE sin cobertura; HY/EME según $q$ y letra D). La figura
+  `r_usd_fases_mf.png` marca esas fases en los flujos mensuales de NDF y spot; la línea roja es la conversión.
+- **Swaps.** $\text{P\&L}=-\sum_k\text{DV01}_k\Delta y_k$ por nodo DV01 en la curva swap de su moneda. En cada
+  diciembre (y en la conversión) el objetivo es
+  $\text{DV01}^{obj}=A\sum_kb_kD^{bm}_k-\sum_{s}x_sD_s$ en CLP sobre la RFL (escalera y CFI), y el análogo en USD sobre la
+  RFE. Con `rfe_cuadre_dv01` = 1 la RFE física toma la duración de su índice, así que el objetivo USD es solo el
+  residuo por pesos fuera del objetivo. Rige el LED con prioridad al USD (sección 7.1). El exceso del libro vigente se
+  cierra y lo que falta se abre en el nodo de `plazo_swap` con MtM 0; en las variantes con costo, transar swaps cuesta
+  `costo_swap_pb_usd` y `costo_swap_pb_clp` por pb de DV01.
+- **MtM.** $\text{MtM}_t=(\text{MtM}_{t-1}+\text{P\&L}_t)(1-1/M)$; lo que decae vence. El MtM CLP entra al patrimonio
+  con su signo y se liquida en caja. Solo los swaps USD postean garantía; su mecánica y sus cifras están en el anexo B.''')
+nb.co('''
+il = [meses_lp.index(m) for m in md]
+mdm = np.array(md) - 1
+tcm = sim['tc']
+lim_te = N['otros_limites_ffgg'].set_index('limite')['valor']
+dv1 = np.median(sim['obj_mf'][0][:, 0], 0)
+libro0['DV01 objetivo dic-26 (US$ Mill./pb)'] = [musd(dv1[0]), dv1[1] / 1e6, np.nan]
+def usd_t(x_, t_):
+    \"\"\"US$ nominales del mes t_ (eje 1) a US$ Mill. reales de t0.\"\"\"
+    return x_ * tcm[:, t_] / defl[:, t_]
+def clp_usd(x_, t_):
+    \"\"\"[CLP, US$] del mes t_ (eje 1; ultimo eje moneda) a US$ Mill. reales de t0, sumando monedas.\"\"\"
+    return x_[..., 0] / defl[:, t_] + x_[..., 1] * tcm[:, t_] / defl[:, t_]
+dvc_d = {r_: g_('dv', r_)[:, md, 0] / defl[:, md] for r_ in REG}
+dvu_d = {r_: usd_t(g_('dv', r_)[:, md, 1], md) for r_ in REG}
+mtu_d = {r_: usd_t(g_('mtm', r_)[:, md, 1], md) for r_ in REG}
+gpo_d = {r_: clp_usd(g_('gpost', r_)[:, md], md) for r_ in REG}
+gre_d = {r_: clp_usd(g_('grec', r_)[:, md], md) for r_ in REG}
+gar_m = {r_: np.concatenate([g_('gar', r_)[..., :3] / defl[:, 1:, None], (g_('gar', r_)[..., 3] * tcm[:, 1:] / defl[:, 1:])[..., None]], -1) for r_ in REG}
+ven_m = {r_: g_('venta', r_) / defl[:, 1:, None] for r_ in REG}
+sw_m = {r_: g_('swap', r_) / defl[:, 1:, None, None] for r_ in REG}
+ndf_m = {r_: g_('ndf', r_) / defl[:, 1:] for r_ in REG}
+pfw_m = {r_: g_('pfwd', r_) / defl[:, 1:] for r_ in REG}
+iX = [nm.CATEGORIAS.index(c_) for c_ in nm.RVE + nm.RFE]
+spot_m = {r_: f_[r_][..., iX, :].sum((-1, -2)) + (g_('gar', r_)[..., 0] - g_('gar', r_)[..., 1] - g_('gar', r_)[..., 2]) / defl[:, 1:] for r_ in REG}
+fwd_d = {r_: g_('fwd', r_)[:, md] / defl[:, md] for r_ in REG}
+cob_d = {r_: g_('cob', r_)[:, mdm] * tcm[:, mdm] / defl[:, mdm] for r_ in REG}
+A_prev = {r_: g_('A', r_)[:, :-1] for r_ in REG}
+cie_m = {r_: g_('cierre', r_) / defl[:, 1:, None] for r_ in REG}
+def an_(a_):
+    return anual(a_[..., None])[..., 0]
+t_cie = {r_: (0 if r_.startswith('MF') else m_conv - 1) for r_ in REG}
+der_reg = pd.DataFrame({r_: {'DV01 USD medio (US$ Mill./pb)': np.median(dvu_d[r_].mean(1)), 'DV01 CLP medio (US$ Mill./pb)': np.median(dvc_d[r_].mean(1)),
+                             'MtM realizado en el primer enganche (US$ Mill.)': np.median(cie_m[r_][:, t_cie[r_]].sum(-1)),
+                             'garantía posteada máx., p95 (US$ Mill.)': np.percentile(gpo_d[r_].max(1), 95),
+                             'MtM positivo no utilizable máx., p95 (US$ Mill.)': np.percentile(gre_d[r_].max(1), 95),
+                             'posteo (US$ Mill./año, p50)': np.median(an_(gar_m[r_][..., 0]).mean(1)),
+                             'devolución a caja (US$ Mill./año, p50)': np.median(an_(gar_m[r_][..., 1]).mean(1)),
+                             'vencimiento cobrado (US$ Mill./año, p50)': np.median(an_(gar_m[r_][..., 2]).mean(1)),
+                             'compra spot neta de US$ (US$ Mill./año, p50)': np.median(an_(gar_m[r_][..., 3]).mean(1)),
+                             'liquidación swaps CLP a caja (US$ Mill./año, p50)': np.median(an_(g_('liq', r_) / defl[:, 1:]).mean(1)),
+                             'venta por garantía (US$ Mill./año, p50)': np.median(an_(ven_m[r_].sum(-1)).mean(1)),
+                             'venta por garantía (US$ Mill./año, p95)': np.percentile(an_(ven_m[r_].sum(-1)).mean(1), 95),
+                             'venta por garantía, peor año (US$ Mill., p95)': np.percentile(an_(ven_m[r_].sum(-1)).max(1), 95),
+                             'de la venta: primer balde (%)': np.median(an_(ven_m[r_][..., 0]).sum(1) / np.maximum(an_(ven_m[r_].sum(-1)).sum(1), 1e-9)) * 100,
+                             'P&L swaps USD (US$ Mill./año, p5)': np.median(np.percentile(an_(sw_m[r_][..., 1].sum(-1)), 5, axis=0)),
+                             'P&L swaps CLP (US$ Mill./año, p5)': np.median(np.percentile(an_(sw_m[r_][..., 0].sum(-1)), 5, axis=0)),
+                             'P&L NDF (US$ Mill./año, p5)': np.median(np.percentile(an_(ndf_m[r_]), 5, axis=0)),
+                             'forward UF: nocional medio (US$ Mill.)': np.median(fwd_d[r_].mean(1)),
+                             'P&L forward UF (US$ Mill./año, p50)': np.median(an_(pfw_m[r_]).mean(1)),
+                             'P&L forward UF (pb/año del AUM)': np.median(an_(pfw_m[r_]).sum(1) / A_m[r_].sum(1) * 12) * 1e4,
+                             'P&L NDF (pb/año del AUM)': np.median(an_(ndf_m[r_]).sum(1) / A_m[r_].sum(1) * 12) * 1e4,
+                             'compra spot neta de US$, total (US$ Mill./año, p50)': np.median(an_(spot_m[r_]).mean(1))} for r_ in REG}).T
+led_A = sim['lp_led'][:, :, il]
+der = pd.DataFrame({'DV01 USD FFGG (p50)': np.median(dvu_d['FFGG con costo'], 0), 'DV01 USD MF (p50)': np.median(dvu_d['MF con costo'], 0),
+                    'DV01 CLP FFGG (p50)': np.median(dvc_d['FFGG con costo'], 0), 'DV01 CLP MF (p50)': np.median(dvc_d['MF con costo'], 0),
+                    'uso LED máximo por etiqueta (%)': np.median(led_A[0].max(-1), 0) * 100,
+                    'uso LED máximo MF (%)': np.median(sim['lp_led_mf'][0][:, il].max(-1), 0) * 100,
+                    'MtM USD FFGG p5': np.percentile(mtu_d['FFGG con costo'], 5, 0), 'MtM USD FFGG p50': np.median(mtu_d['FFGG con costo'], 0),
+                    'MtM USD FFGG p95': np.percentile(mtu_d['FFGG con costo'], 95, 0),
+                    'garantía posteada FFGG p50': np.median(gpo_d['FFGG con costo'], 0), 'garantía posteada FFGG p95': np.percentile(gpo_d['FFGG con costo'], 95, 0),
+                    'MtM no utilizable FFGG p50': np.median(gre_d['FFGG con costo'], 0), 'MtM no utilizable FFGG p95': np.percentile(gre_d['FFGG con costo'], 95, 0),
+                    'venta por garantía FFGG (anual, p50)': np.median(an_(ven_m['FFGG con costo'].sum(-1)), 0),
+                    'venta por garantía FFGG (anual, p95)': np.percentile(an_(ven_m['FFGG con costo'].sum(-1)), 95, 0),
+                    'venta por garantía MF (anual, p95)': np.percentile(an_(ven_m['MF con costo'].sum(-1)), 95, 0),
+                    'compra spot neta FFGG (anual, p50)': np.median(an_(gar_m['FFGG con costo'][..., 3]), 0),
+                    'cobertura NDF FFGG (US$ Mill.)': np.median(g_('cob', 'FFGG con costo')[:, mdm] * tcm[:, mdm] / defl[:, mdm], 0),
+                    'cobertura NDF MF (US$ Mill.)': np.median(g_('cob', 'MF con costo')[:, mdm] * tcm[:, mdm] / defl[:, mdm], 0),
+                    'forward UF FFGG (US$ Mill.)': np.median(fwd_d['FFGG con costo'], 0), 'forward UF MF (US$ Mill.)': np.median(fwd_d['MF con costo'], 0),
+                    'forward UF FFGG (% del AUM)': np.median(fwd_d['FFGG con costo'] / A_d['FFGG con costo'].sum(-1), 0) * 100,
+                    'forward UF MF (% del AUM)': np.median(fwd_d['MF con costo'] / A_d['MF con costo'].sum(-1), 0) * 100,
+                    'P&L forward UF FFGG (anual, p50)': np.median(an_(pfw_m['FFGG con costo']), 0)}, index=etq)
+libro0.to_csv(f'{R}/outputs/tablas/r_libro_derivados_t0.csv')
+der_reg.to_csv(f'{R}/outputs/tablas/r_derivados_regimen.csv')
+der.to_csv(f'{R}/outputs/tablas/r_derivados.csv')
+resumen.update(derivados=der_reg.to_dict(orient='index'), dv_obj_dic26_usd=float(libro0.loc['USD', 'DV01 objetivo dic-26 (US$ Mill./pb)']),
+               dv_obj_dic26_clp=float(libro0.loc['CLP', 'DV01 objetivo dic-26 (US$ Mill./pb)']),
+               dv01_usd_fg_dic27=float(der.loc['dic-27', 'DV01 USD FFGG (p50)']), dv01_clp_fg_dic27=float(der.loc['dic-27', 'DV01 CLP FFGG (p50)']),
+               uso_led_dic27=float(der.loc['dic-27', 'uso LED máximo por etiqueta (%)']),
+               gpost_p95_dic30=float(der.loc['dic-30', 'garantía posteada FFGG p95']), grec_p95_dic30=float(der.loc['dic-30', 'MtM no utilizable FFGG p95']),
+               mtm_usd_p5_dic30=float(der.loc['dic-30', 'MtM USD FFGG p5']), mtm_usd_p5_dic50=float(der.loc['dic-50', 'MtM USD FFGG p5']),
+               venta_gar_fg_p95_dic30=float(der.loc['dic-30', 'venta por garantía FFGG (anual, p95)']),
+               cob_dif_dic27=float(der.loc['dic-27', 'cobertura NDF FFGG (US$ Mill.)'] - der.loc['dic-27', 'cobertura NDF MF (US$ Mill.)']),
+               cob_dif_dic28=float(der.loc['dic-28', 'cobertura NDF FFGG (US$ Mill.)'] - der.loc['dic-28', 'cobertura NDF MF (US$ Mill.)']),
+               fwd={k_: {c_: float(der.loc[k_, c_]) for c_ in ['forward UF FFGG (US$ Mill.)', 'forward UF MF (US$ Mill.)', 'forward UF FFGG (% del AUM)', 'forward UF MF (% del AUM)']}
+                    for k_ in ['dic-27', 'dic-30', 'dic-40', 'dic-50', 'dic-2100']},
+               fwd_pb={r_: float(der_reg.loc[r_, 'P&L forward UF (pb/año del AUM)']) for r_ in REG},
+               ndf_pb={r_: float(der_reg.loc[r_, 'P&L NDF (pb/año del AUM)']) for r_ in REG})
+fig, axs = plt.subplots(2, 2, figsize=(14, 7.5))
+for r_ in RC:
+    gr.abanico(axs[0, 0], anios_dic, dvu_d[r_], COL[r_], f'USD {LAB[r_]}', bandas=((5, 95),))
+    axs[0, 0].plot(anios_dic, np.median(dvc_d[r_], 0), color=COL[r_], ls='--', label=f'CLP {LAB[r_]} (p50)')
+    gr.abanico(axs[0, 1], anios_dic, cob_d[r_], COL[r_], LAB[r_], bandas=((5, 95),))
+    gr.abanico(axs[1, 0], anios_dic, fwd_d[r_], COL[r_], LAB[r_], bandas=((5, 95),))
+    gr.abanico(axs[1, 1], anios_dic, an_(pfw_m[r_]) / A_d[r_].sum(-1) * 1e4, COL[r_], LAB[r_], bandas=((5, 95),))
+axs[0, 0].axhline(0, color=gr.TINTA2, lw=0.8)
+axs[1, 1].axhline(0, color=gr.TINTA2, lw=0.8)
+axs[0, 0].set(title='DV01 de swaps en diciembre (US$ Mill./pb; > 0 recibe fija)')
+axs[0, 1].set(title='Cobertura USD: nocional NDF vendido en diciembre (US$ Mill.)')
+axs[1, 0].set(title='Cobertura UF: nocional forward UF vendido en diciembre (US$ Mill.)')
+axs[1, 1].set(title='P&L anual de los forwards UF (pb del AUM)')
+for ax in axs.ravel():
+    ax.legend(fontsize=7)
+for ax in axs.ravel()[:3]:
+    gr.miles(ax)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_derivados.png')
+FASES = [('transitorio 1 (abr–sep 27)', '2027-04-30', '2027-09-30'), ('transitorio 2 (oct 27–mar 28)', '2027-10-31', '2028-03-31'),
+         ('permanente', '2028-04-30', '2029-12-31')]
+v_f = (fechas[1:] >= pd.Timestamp('2026-12-31')) & (fechas[1:] <= pd.Timestamp('2029-12-31'))
+x_f = fechas[1:][v_f]
+fig, axs = plt.subplots(1, 2, figsize=(14, 3.8))
+for r_ in RC:
+    cb_ = g_('cob', r_) * tcm[:, :-1] / defl[:, :-1]
+    d_cb = np.diff(cb_, axis=1, prepend=cb_[:, :1])
+    for ax, x_ in [(axs[0], d_cb), (axs[1], spot_m[r_])]:
+        ax.plot(x_f, np.median(x_[:, v_f], 0), color=COL[r_], lw=1.6, label=LAB[r_])
+        ax.fill_between(x_f, np.percentile(x_[:, v_f], 5, 0), np.percentile(x_[:, v_f], 95, 0), color=COL[r_], alpha=0.15, lw=0)
+for ax in axs:
+    for i_, (lf_, a_, b_) in enumerate(FASES):
+        ax.axvspan(pd.Timestamp(a_) - pd.offsets.MonthBegin(1), pd.Timestamp(b_), color=gr.AZULES[0], alpha=0.35 if i_ < 2 else 0.12, lw=0)
+        ax.annotate(lf_.replace(' (', chr(10) + '('), (pd.Timestamp(a_), 1), xycoords=('data', 'axes fraction'), xytext=(2, -4), textcoords='offset points', va='top', fontsize=7, color=gr.TINTA2)
+    ax.axvline(fechas[m_conv], color=gr.ROJO, ls=':', lw=1)
+    ax.axhline(0, color=gr.TINTA2, lw=0.8)
+    ax.legend(fontsize=7, loc='lower right')
+    gr.miles(ax)
+axs[0].set(title='Cobertura USD: variación mensual del nocional NDF (US$ Mill.)')
+axs[1].set(title='Spot USD: RVE + RFE desde flujos y garantía (US$ Mill.)')
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_usd_fases_mf.png')
+GAR_C = ['garantía posteada máx., p95 (US$ Mill.)', 'MtM positivo no utilizable máx., p95 (US$ Mill.)', 'posteo (US$ Mill./año, p50)',
+         'devolución a caja (US$ Mill./año, p50)', 'vencimiento cobrado (US$ Mill./año, p50)', 'compra spot neta de US$ (US$ Mill./año, p50)',
+         'venta por garantía (US$ Mill./año, p50)', 'venta por garantía (US$ Mill./año, p95)', 'venta por garantía, peor año (US$ Mill., p95)',
+         'de la venta: primer balde (%)']
+display(libro0.round(1))
+display(der_reg.drop(columns=GAR_C).round(1))
+der.loc[sel, [c_ for c_ in der.columns if 'garant' not in c_ and 'no utilizable' not in c_ and 'spot' not in c_]].round(1)
+''')
+
+nb.md(r'''
+### 7.1 Límite de exposición a derivados (LED)
+
+El régimen de inversión fija $\text{LED}=\text{EME}/V\le\overline{\text{LED}}$, con $\overline{\text{LED}}$ = 3% en las
+etapas 1 a 5 y 2,5% en las 6 a 10 (RX FFGG XIII.1), y 3% en A y B, 2,5% en C y 2% en D y E (RI MF II.2.5 d.1). La EME
+excluye las coberturas de moneda exigidas (NDF), de modo que solo cuentan los swaps USD y CLP. Se aproxima con un
+shock paralelo de $\Delta$ = `shock_led_pb` en cada curva, sin neteo entre monedas:
+$$\frac{\text{EME}}{V}=\frac{\Delta\big(|\text{DV01}^{CLP}|+|\text{DV01}^{USD}|\,tc\big)}{V}.$$
+En el enganche, el swap USD tiene prioridad y el CLP toma el remanente. La tabla muestra $\text{EME}/V$ en % del
+fondo después del enganche de cada diciembre, la mediana por etiqueta y la fracción de trayectorias en el techo.
+''')
+nb.co('''
+lim_fg = cart['led_q'][sim['q_lab'][md]] * 100
+lim_mf = cart['led_mf'] * 100
+eme_fg = sim['lp_led'][0][:, il] * lim_fg[None]
+eme_mf = sim['lp_led_mf'][0][:, il] * lim_mf[None, None]
+techo_fg = (sim['lp_led'][0][:, il] >= 0.99).mean(0) * 100
+techo_mf = (sim['lp_led_mf'][0][:, il] >= 0.99).mean(0) * 100
+led_tab = pd.concat({'FFGG (p50, % del fondo)': pd.DataFrame(np.median(eme_fg, 0), index=etq, columns=nm.ETAPAS),
+                     'MF (p50, % del fondo)': pd.DataFrame(np.median(eme_mf, 0), index=etq, columns=nm.FONDOS)}, axis=1)
+led_techo = pd.concat({'FFGG en el techo (% tray.)': pd.DataFrame(techo_fg, index=etq, columns=nm.ETAPAS),
+                       'MF en el techo (% tray.)': pd.DataFrame(techo_mf, index=etq, columns=nm.FONDOS)}, axis=1)
+led_tab.to_csv(f'{R}/outputs/tablas/r_led.csv')
+led_techo.to_csv(f'{R}/outputs/tablas/r_led_techo.csv')
+anio_techo = {lk_: next((int(y_) for y_, z_ in zip(anios_dic, lv_) if z_ >= 50), None)
+              for lk_, lv_ in list(zip(nm.ETAPAS, techo_fg.T)) + list(zip(nm.FONDOS, techo_mf.T))}
+resumen.update(led_fg={lk_: {le_: float(led_tab.loc[lk_, ('FFGG (p50, % del fondo)', le_)]) for le_ in nm.ETAPAS} for lk_ in ['dic-30', 'dic-40', 'dic-50', 'dic-60', 'dic-2100']},
+               led_mf={lk_: {lf_: float(led_tab.loc[lk_, ('MF (p50, % del fondo)', lf_)]) for lf_ in nm.FONDOS} for lk_ in ['dic-30', 'dic-40', 'dic-50', 'dic-60', 'dic-2100']},
+               led_techo={lk_: led_techo.loc[lk_].droplevel(0).to_dict() for lk_ in ['dic-30', 'dic-40', 'dic-50', 'dic-60']},
+               anio_techo_led=anio_techo)
+fig, axs = plt.subplots(1, 2, figsize=(14, 4.2), sharey=True)
+for lj_, le_ in enumerate(nm.ETAPAS):
+    lm_ = np.median(eme_fg[:, :, lj_], 0)
+    axs[0].plot(anios_dic, lm_, color=gr.SERIES[lj_ % len(gr.SERIES)], ls='-' if lj_ < 5 else '--', label=le_)
+    lt_ = lm_ >= 0.995 * lim_fg[:, lj_]
+    axs[0].scatter(np.array(anios_dic)[lt_], lm_[lt_], color=gr.ROJO, s=16, zorder=5, label='en el techo' if lt_.any() and 'en el techo' not in axs[0].get_legend_handles_labels()[1] else None)
+for lv_, lt_ in [(3.0, 'techo E1–E5'), (2.5, 'techo E6–E10')]:
+    axs[0].axhline(lv_, color=gr.ROJO, lw=0.9, ls=':')
+    axs[0].annotate(lt_, (anios_dic[0], lv_), xytext=(0, 3), textcoords='offset points', fontsize=7, color=gr.ROJO)
+for lj_, lf_ in enumerate(nm.FONDOS):
+    lm_ = np.median(eme_mf[:, :, lj_], 0)
+    axs[1].plot(anios_dic, lm_, color=gr.SERIES[lj_], label=lf_)
+    lt_ = lm_ >= 0.995 * lim_mf[lj_]
+    axs[1].scatter(np.array(anios_dic)[lt_], lm_[lt_], color=gr.ROJO, s=16, zorder=5)
+for lv_, lt_ in [(3.0, 'techo A y B'), (2.5, 'techo C'), (2.0, 'techo D y E')]:
+    axs[1].axhline(lv_, color=gr.ROJO, lw=0.9, ls=':')
+    axs[1].annotate(lt_, (anios_dic[0], lv_), xytext=(0, 3), textcoords='offset points', fontsize=7, color=gr.ROJO)
+axs[0].set(title='FFGG: EME/V tras el enganche, p50 (rojo = en el techo)', ylabel='% del fondo')
+axs[1].set(title='MF: EME/V tras el enganche, p50 (rojo = en el techo)')
+axs[0].legend(ncol=2, fontsize=7)
+axs[1].legend(fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_led.png')
+lim_col = np.r_[lim_fg[-1], lim_mf]
+display(led_tab.loc[sel].style.format('{:.2f}')
+        .apply(lambda f_: np.where(f_.to_numpy() >= 0.995 * lim_col, f'color: {gr.ROJO}; font-weight: bold', ''), axis=1))
+led_techo.loc[sel].round(0)
+''')
+
+# ======================================================== 8b. tracking error
+nb.md(r'''
+### 7.2 Tracking error ex post
+
+Se sigue el Anexo 3 del régimen de inversión. La diferencia mensual de retorno real es
+$d_t=(r_t-r^{cr}_t)/(1+\pi_t)$. La cartera de referencia $r^{cr}$ usa $w^\star(q)$ con la cobertura del benchmark, la
+RFE con la duración de su índice y la RFL con la duración de mercado de la escalera (E1–E5) o el centro del corredor
+(E6–E10). Para los MF usa su objetivo $w^{bm}$ y su cobertura. La referencia no tiene swaps. Como el reportafoleo es
+anual, el TE recoge también la deriva de la cartera entre diciembres. Cada cinco años, en marzo, la ventana de
+nacimiento completa pasa a la etapa siguiente con la cartera de la anterior (traslado en especie) y el reportafoleo
+la corrige en diciembre. La tabla final separa la desviación mensual de $d_t$ en esos meses de transición, en
+diciembre (cuando la escalera se revaloriza exacta) y en el resto.
+
+$$TE_m=\sigma\big(d_t\big)_{t\in[m-36,\,m-1]},\qquad
+\overline{TE}_m=\sqrt{\tfrac{1}{36}\textstyle\sum_{t=m-36}^{m-1}TE^{\max\,2}_t}.$$
+
+El máximo mensual $TE^{\max}_t$ es 1,3% hasta `te_transitorio_hasta` y 0,87% después. El TE se descompone
+recalculándolo sin el P&L de los swaps USD, sin el de todos los swaps y sin el de los forwards UF (este último
+aproximado con el P&L del régimen sobre su AUM total, igual para cada fondo).
+''')
+nb.co('''
+W36 = int(par['te_ventana_meses'])
+pi_ = sim['uf'][:, 1:] / sim['uf'][:, :-1] - 1
+tmax = np.where(fechas[1:] <= pd.Timestamp(par['te_transitorio_hasta']), lim_te['TE_mensual_transitorio'], lim_te['TE_mensual'])
+def movil(x_, w_):
+    \"\"\"Suma movil de w meses sobre el eje temporal 1; el elemento k cubre [k, k + w - 1].\"\"\"
+    c_ = np.cumsum(x_, axis=1)
+    return np.concatenate([c_[:, w_ - 1:w_], c_[:, w_:] - c_[:, :-w_]], 1)
+def te36(d_):
+    \"\"\"TE ex post de ventana W36 meses sobre el eje temporal 1.\"\"\"
+    s1, s2 = movil(d_, W36), movil(d_ ** 2, W36)
+    return np.sqrt(np.maximum(s2 - s1 ** 2 / W36, 0) / (W36 - 1))
+tlim = np.sqrt(movil((tmax[v] ** 2)[None, :, None], W36) / W36)[0, :, 0]
+fin_v = fechas[1:][v][W36 - 1:]
+te_ = {}
+for r_ in REG:
+    k_, i_ = VI[r_]
+    r_r, r_b = g_('r', r_)[:, v], sim[f'rb_{k_}'][i_][:, v]
+    sw_ = g_('swap', r_)[:, v] / np.maximum(A_prev[r_][:, v], 1)[..., None]
+    den = (1 + pi_[:, v])[..., None]
+    pf_ = g_('pfwd', r_)[:, v] / np.maximum(A_prev[r_][:, v].sum(-1), 1)
+    te_[r_] = {'total': te36((r_r - r_b) / den), 'sin swaps USD': te36((r_r - sw_[..., 1] - r_b) / den),
+               'sin swaps': te36((r_r - sw_.sum(-1) - r_b) / den), 'sin forwards UF': te36((r_r - pf_[..., None] - r_b) / den)}
+te_reg = pd.DataFrame({r_: {**{f'TE {k} (%, p50)': np.median(x_.mean((1, 2))) * 100 for k, x_ in te_[r_].items()},
+                            'TE > máximo (% de etiquetas-mes)': (te_[r_]['total'] > tlim[None, :, None]).mean() * 100,
+                            'TE sin swaps USD > máximo (%)': (te_[r_]['sin swaps USD'] > tlim[None, :, None]).mean() * 100} for r_ in REG}).T
+te_lab = pd.DataFrame({k: np.median(x_.mean(1), 0) * 100 for k, x_ in te_['FFGG con costo'].items()}, index=nm.ETAPAS)
+te_lab['TE > máximo (% de meses)'] = (te_['FFGG con costo']['total'] > tlim[None, :, None]).mean((0, 1)) * 100
+ec_ = sim['Ec']
+m_tr = [m for m in range(m_conv + 1, T + 1) if (ec_[m] != ec_[m - 1]).any()]
+m_d = next(m for m in range(m_tr[0], T + 1) if fechas[m].month == 12)
+mes_t = fechas[1:].month.to_numpy()
+en_tr = np.zeros(T, bool)
+for m0 in m_tr:
+    md0 = next((m for m in range(m0, T + 1) if fechas[m].month == 12), T)
+    en_tr[m0:md0 - 1] = True
+d_fc = (g_('r', 'FFGG con costo') - sim['rb_fg'][0]) / (1 + pi_)[..., None]
+grupos_te = {'transición (abril a noviembre)': en_tr & v, 'diciembre': (mes_t == 12) & v & ~en_tr, 'resto': v & ~en_tr & (mes_t != 12)}
+te_comp = pd.DataFrame({k_: np.std(d_fc[:, msk_], axis=1).mean(0) * 100 for k_, msk_ in grupos_te.items()}, index=nm.ETAPAS)
+te_comp.to_csv(f'{R}/outputs/tablas/r_te_componentes.csv')
+d6_ = sim['dur_fg'][0][:, :, 5]
+resumen.update(anio_tr0=int(fechas[m_tr[0]].year), e6_dur_antes=float(np.median(d6_[:, m_tr[0] - 1])), e6_dur_despues=float(np.median(d6_[:, m_tr[0]])),
+               e6_dur_dic=float(np.median(d6_[:, m_d])), te6_comp=te_comp.loc['E6'].to_dict(), te_comp_media=te_comp.mean().to_dict())
+display(te_comp.round(2))
+te_reg.to_csv(f'{R}/outputs/tablas/r_te_regimen.csv')
+te_lab.to_csv(f'{R}/outputs/tablas/r_te_ffgg.csv')
+resumen.update(te=te_reg.to_dict(orient='index'), te_max=float(lim_te['TE_mensual']), te_max_tr=float(lim_te['TE_mensual_transitorio']),
+               te_lab=te_lab['total'].to_dict(), te_lab_sin_usd=te_lab['sin swaps USD'].to_dict())
+fig, axs = plt.subplots(1, 2, figsize=(14, 3.8))
+te_y = (pd.DataFrame(np.median(te_['FFGG con costo']['total'], 0) * 100, index=fin_v, columns=nm.ETAPAS).resample('YE').mean()
+        .assign(máximo=pd.Series(tlim * 100, index=fin_v).resample('YE').mean()))
+for l_ in range(10):
+    axs[0].plot(te_y.index.year, te_y.iloc[:, l_], color=(gr.SERIES + gr.AZULES)[l_], lw=1.2, label=nm.ETAPAS[l_])
+axs[0].plot(te_y.index.year, te_y['máximo'], color=gr.ROJO, ls='--', lw=1.5, label='máximo')
+axs[0].set(title='TE ex post 36m, FFGG (mediana, promedio anual, % mensual)')
+axs[0].legend(ncol=4, fontsize=7)
+te_rc = te_reg.loc[RC].rename(index=LAB)
+xb = np.arange(len(RC))
+for j_, k_ in enumerate(['total', 'sin swaps USD', 'sin swaps', 'sin forwards UF']):
+    axs[1].bar(xb + (j_ - 1.5) * 0.2, te_rc[f'TE {k_} (%, p50)'], width=0.2, color=gr.SERIES[j_], label=k_)
+axs[1].axhline(lim_te['TE_mensual'] * 100, color=gr.ROJO, ls='--', lw=1)
+axs[1].set_xticks(xb, te_rc.index, fontsize=8)
+axs[1].set(title='TE medio por régimen y su descomposición (% mensual)')
+axs[1].legend(fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_te.png')
+display(te_lab.round(3))
+te_reg.round(3)
+''')
+
+# ======================================================== 9. duracion y stock
+nb.md(r'''
+## 8. Escalera, emisiones, duración y stock
+
+- **Emisiones:** monto anual simulado por categoría, en US\$ Mill. reales de $t_0$.
+- **Duración RFL:** la que logra cada FFGG en diciembre con el programa lineal, frente al corredor; la de los MF y la
+  del stock de mercado.
+- **Participación en el stock:** tenencia FFGG (y MF) sobre el valor de mercado por rol de curva y nodo DV01.
+- **Restricción de stock:** compras RFL que no caben en el stock libre (quedan en IIF), en el flujo mensual y en el
+  reportafoleo, y déficit de duración frente al piso del corredor.
+- **Corredor en DV01** (sección 8.1): déficit físico frente al piso y la parte que cubre el swap CLP.
+''')
+nb.co('''
+md_t = np.array(md) - 1
+emis_d = sim['emision'][:, md_t] / defl[:, md, None]
+emi_tab = pd.DataFrame({f'{c_} {q_}': np.percentile(emis_d[..., j_], {'p5': 5, 'p50': 50, 'p95': 95}[q_], axis=0) for j_, c_ in enumerate(['RFG', 'RFC']) for q_ in ['p5', 'p50', 'p95']}, index=etq)
+dur_lab = pd.DataFrame(np.median(sim['lp_dur'][0][:, il], 0), index=etq, columns=nm.ETAPAS)
+dur_mf_d = pd.DataFrame(np.median(sim['dur_mf'][0][:, md], 0), index=etq, columns=nm.FONDOS)
+dur_mk = pd.DataFrame(np.median(sim['dur_mkt'][:, md], 0), index=etq, columns=['mercado RFG', 'mercado RFC'])
+corr_lab = corr_q[sim['q_lab'][md]]
+part_fg = np.median(sim['part_fg'][0][:, il], 0)
+part_mf = np.median(sim['part_mf'][0][:, il], 0)
+NODL = [f'{k_:g}a' for k_ in NOD]
+part_tab = pd.concat({'FFGG': pd.DataFrame(part_fg.reshape(len(il), -1) * 100, index=etq, columns=[f'{r_} {k_}' for r_ in bo.ROLES for k_ in NODL]),
+                      'MF': pd.DataFrame(part_mf.reshape(len(il), -1) * 100, index=etq, columns=[f'{r_} {k_}' for r_ in bo.ROLES for k_ in NODL])}, axis=1)
+fuera_an = {r_: anual((g_('fuera', r_) / defl[:, 1:])[..., None])[..., 0] for r_ in REG}
+stock_tab = pd.DataFrame({'RFL que no cupo, FFGG con costo (US$ Mill./año, p50)': np.median(fuera_an['FFGG con costo'], 0),
+                          'RFL que no cupo, FFGG con costo (US$ Mill./año, p95)': np.percentile(fuera_an['FFGG con costo'], 95, 0),
+                          'RFL que no cupo, MF con costo (US$ Mill./año, p50)': np.median(fuera_an['MF con costo'], 0),
+                          'RFL que no cupo, FFGG con costo (% del AUM)': np.median(fuera_an['FFGG con costo'] / A_d['FFGG con costo'].sum(-1), 0) * 100,
+                          **{f'déficit de duración {e_} (años, p50)': np.median(sim['lp_def'][0][:, il, l_], 0) for l_, e_ in zip(range(5, 10), nm.ETAPAS[5:])},
+                          **{f'déficit de duración {e_} (años, p95)': np.percentile(sim['lp_def'][0][:, il, l_], 95, 0) for l_, e_ in zip(range(5, 7), nm.ETAPAS[5:7])},
+                          'participación FFGG máx. por celda (%)': part_fg.reshape(len(il), -1).max(1) * 100}, index=etq)
+dur_lab.to_csv(f'{R}/outputs/tablas/r_duracion.csv')
+emi_tab.to_csv(f'{R}/outputs/tablas/r_emisiones.csv')
+part_tab.to_csv(f'{R}/outputs/tablas/r_participacion_stock.csv')
+stock_tab.to_csv(f'{R}/outputs/tablas/r_stock.csv')
+resumen.update(dur_e6_dic27=float(dur_lab.loc['dic-27', 'E6']), piso_e6=float(corr_lab[0, 5, 0]), dur_lab_dic27=dur_lab.loc['dic-27'].to_dict(),
+               dur_lab_dic40=dur_lab.loc['dic-40'].to_dict(), corredor_min=dict(zip(nm.ETAPAS[5:], corr_lab[0, 5:, 0].tolist())),
+               dur_mkt_dic27=dur_mk.loc['dic-27'].to_dict(), dur_mkt_dic50=dur_mk.loc['dic-50'].to_dict(),
+               dur_mf_dic27=dur_mf_d.loc['dic-27'].to_dict(), dur_mf_dic40=dur_mf_d.loc['dic-40'].to_dict(),
+               part_fg_10y_dic27={r_: float(part_fg[0, i_, -1] * 100) for i_, r_ in enumerate(bo.ROLES)},
+               part_fg_10y_dic40={r_: float(part_fg[etq.index('dic-40'), i_, -1] * 100) for i_, r_ in enumerate(bo.ROLES)},
+               part_mf_10y_dic27={r_: float(part_mf[0, i_, -1] * 100) for i_, r_ in enumerate(bo.ROLES)},
+               deficit_e6={k_: float(stock_tab.loc[k_, 'déficit de duración E6 (años, p50)']) for k_ in ['dic-27', 'dic-30', 'dic-40', 'dic-50']},
+               deficit_e6_p95={k_: float(stock_tab.loc[k_, 'déficit de duración E6 (años, p95)']) for k_ in ['dic-27', 'dic-30', 'dic-40', 'dic-50']},
+               fuera_fg={k_: float(stock_tab.loc[k_, 'RFL que no cupo, FFGG con costo (US$ Mill./año, p50)']) for k_ in ['dic-27', 'dic-30', 'dic-35', 'dic-40', 'dic-50']},
+               fuera_fg_pct={k_: float(stock_tab.loc[k_, 'RFL que no cupo, FFGG con costo (% del AUM)']) for k_ in ['dic-30', 'dic-35', 'dic-40', 'dic-50']},
+               fuera_mf={k_: float(stock_tab.loc[k_, 'RFL que no cupo, MF con costo (US$ Mill./año, p50)']) for k_ in ['dic-30', 'dic-40', 'dic-50']},
+               anio_saturacion=next((int(y_) for y_, z_ in zip(anios_dic, part_fg.reshape(len(il), -1).max(1)) if z_ > 0.95), None),
+               emision_dic27={c_: float(emi_tab.loc['dic-27', f'{c_} p50']) for c_ in ['RFG', 'RFC']},
+               emision_dic50={c_: float(emi_tab.loc['dic-50', f'{c_} p50']) for c_ in ['RFG', 'RFC']})
+fig, axs = plt.subplots(1, 3, figsize=(17, 3.9))
+for i_, l_ in enumerate(range(5, 10)):
+    axs[0].plot(anios_dic, dur_lab.iloc[:, l_], color=gr.SERIES[i_], label=nm.ETAPAS[l_])
+    axs[0].plot(anios_dic, corr_lab[:, l_, 0], color=gr.SERIES[i_], ls=':', lw=1)
+    bajo_ = dur_lab.iloc[:, l_].to_numpy() < corr_lab[:, l_, 0] - 1e-6
+    axs[0].scatter(np.array(anios_dic)[bajo_], dur_lab.iloc[:, l_].to_numpy()[bajo_], color=gr.ROJO, s=14, zorder=5,
+                   label='bajo el piso' if i_ == 0 else None)
+axs[0].plot(anios_dic, dur_lab.iloc[:, :5].mean(axis=1), color=gr.TINTA2, lw=1.2, label='E1–E5 (media)')
+axs[0].set(title='Duración RFL física y piso (punteado); rojo = bajo el piso', ylabel='años')
+axs[0].legend(ncol=3, fontsize=7)
+for ff_ in range(5):
+    axs[1].plot(anios_dic, dur_mf_d.iloc[:, ff_], color=(gr.SERIES + gr.AZULES)[ff_], label=nm.FONDOS[ff_])
+axs[1].plot(anios_dic, dur_mk['mercado RFG'], color=gr.TINTA, ls='--', label='stock RFG')
+axs[1].plot(anios_dic, dur_mk['mercado RFC'], color=gr.TINTA2, ls='--', label='stock RFC')
+axs[1].set(title='Duración RFL de los MF y del stock (mediana)', ylabel='años')
+axs[1].legend(ncol=2, fontsize=7)
+for j_, c_ in enumerate(['RFG', 'RFC']):
+    gr.abanico(axs[2], anios_dic, emis_d[..., j_], gr.SERIES[j_], c_, bandas=((5, 95),))
+axs[2].set(title='Emisión anual simulada (US$ Mill. reales de t0)')
+axs[2].legend(fontsize=7)
+gr.miles(axs[2])
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_duracion.png')
+fig, axs = plt.subplots(1, 2, figsize=(12, 3.2))
+for ax, (tt_, x_) in zip(axs, [('FFGG', part_fg), ('MF', part_mf)]):
+    im = ax.imshow(x_[etq.index('dic-30')] * 100, cmap='Blues', vmin=0, vmax=100, aspect='auto')
+    for (a_, b_), z_ in np.ndenumerate(x_[etq.index('dic-30')] * 100):
+        ax.text(b_, a_, f'{z_:.0f}', ha='center', va='center', fontsize=8, color='white' if z_ > 55 else gr.TINTA)
+    ax.set_xticks(range(len(NODL)), NODL)
+    ax.set_yticks(range(3), bo.ROLES)
+    ax.grid(False)
+    ax.set(title=f'Participación en el stock, {tt_}, dic-30 (%)')
+fig.colorbar(im, ax=axs, shrink=0.8)
+gr.guardar(fig, f'{R}/outputs/figuras/r_participacion.png')
+display(dur_lab.loc[sel, nm.ETAPAS[5:]].style.format('{:.2f}')
+        .apply(lambda c_: np.where(c_ < corr_lab[0, nm.ETAPAS.index(c_.name), 0] - 1e-6, f'color: {gr.ROJO}; font-weight: bold', ''), axis=0))
+display(dur_mf_d.join(dur_mk).loc[sel].round(2))
+display(emi_tab.loc[sel].round(0))
+display(part_tab.loc[['dic-27', 'dic-30', 'dic-40', 'dic-50']].round(0))
+stock_tab.loc[sel].round(2)
+''')
+
+nb.md(r'''
+### 8.1 Corredor en DV01: déficit físico y cobertura con swap CLP
+
+El corredor de la RX rige sobre la duración implícita en la combinación de índices RFG y RFC de la asignación
+estratégica, no sobre la cartera física. Su exigencia en riesgo de tasa es un DV01 mínimo de la RFL. Para cada
+etiqueta $\ell$ de E6–E10, en cada diciembre tras el reportafoleo y el enganche, en US\$ Mill. reales de $t_0$ por pb:
+$$\text{DV01}^{piso}_\ell=A_\ell\,(b_{\ell,RFG}+b_{\ell,RFC})\,D^{min}_\ell\cdot10^{-4},\qquad
+\text{DV01}^{bonos}_\ell=\sum_sx_{\ell,s}D_s\cdot10^{-4},$$
+$$\text{déficit físico}_\ell=\max(\text{DV01}^{piso}_\ell-\text{DV01}^{bonos}_\ell,0),\qquad
+\text{no cubierto}_\ell=\max(\text{DV01}^{piso}_\ell-\text{DV01}^{bonos}_\ell-\text{DV01}^{swap\,CLP}_\ell,0).$$
+El déficit físico es la duración que el stock en circulación no alcanza a dar a la etiqueta. El enganche lo cubre con
+swap CLP (recibe fija) hasta el centro del corredor, sujeto al LED. Lo que queda no cubierto es el faltante de riesgo
+de tasa que el fondo no puede tomar con bonos ni con derivados. Las medianas se calculan sobre cada medida por
+trayectoria.
+''')
+nb.co('''
+dvc_c = g_('dvc', 'FFGG con costo')[:, md][:, :, 5:] / defl[:, md, None, None]
+def_f = np.maximum(dvc_c[..., 0] - dvc_c[..., 1], 0)
+def_n = np.maximum(dvc_c[..., 0] - dvc_c[..., 1] - dvc_c[..., 2], 0)
+def_s = def_f - def_n
+E_C = nm.ETAPAS[5:]
+dvc_tab = pd.concat({e_: pd.DataFrame({'DV01 piso': np.median(dvc_c[:, :, j_, 0], 0), 'DV01 bonos': np.median(dvc_c[:, :, j_, 1], 0),
+                                       'DV01 swap CLP': np.median(dvc_c[:, :, j_, 2], 0), 'déficit físico': np.median(def_f[:, :, j_], 0),
+                                       'cubierto con swap': np.median(def_s[:, :, j_], 0), 'no cubierto': np.median(def_n[:, :, j_], 0),
+                                       'no cubierto p95': np.percentile(def_n[:, :, j_], 95, 0)}, index=etq)
+                     for j_, e_ in enumerate(E_C)}, axis=1)
+dvc_tab.to_csv(f'{R}/outputs/tablas/r_corredor_dv01.csv')
+dvc_res = pd.DataFrame({'déficit físico E6–E10': np.median(def_f.sum(-1), 0), 'cubierto con swap E6–E10': np.median(def_s.sum(-1), 0), 'no cubierto E6–E10': np.median(def_n.sum(-1), 0)}, index=etq)
+anio_def = {e_: next((int(y_) for y_, z_ in zip(anios_dic, np.median(def_f[:, :, j_], 0)) if z_ > 0.05), None) for j_, e_ in enumerate(E_C)}
+resumen.update(dvc_e6={k_: {c_: float(dvc_tab.loc[k_, ('E6', c_)]) for c_ in ['DV01 piso', 'DV01 bonos', 'DV01 swap CLP', 'déficit físico', 'cubierto con swap', 'no cubierto', 'no cubierto p95']}
+                       for k_ in ['dic-27', 'dic-30', 'dic-35', 'dic-40', 'dic-50']},
+               dvc_tot={k_: dvc_res.loc[k_].to_dict() for k_ in ['dic-30', 'dic-40', 'dic-50']},
+               anio_def_dv01=anio_def)
+fig, axs = plt.subplots(1, 2, figsize=(14, 3.9))
+for c_, col_, ls_ in [('DV01 piso', gr.ROJO, ':'), ('DV01 bonos', gr.SERIES[0], '-')]:
+    axs[0].plot(anios_dic, dvc_tab[('E6', c_)], color=col_, ls=ls_, label=f'E6 {c_}')
+gr.abanico(axs[0], anios_dic, dvc_c[:, :, 0, 1] + dvc_c[:, :, 0, 2], gr.SERIES[1], 'E6 bonos + swap CLP', bandas=((5, 95),))
+nc_ = dvc_tab[('E6', 'no cubierto')].to_numpy() > 0.05
+axs[0].scatter(np.array(anios_dic)[nc_], (dvc_tab[('E6', 'DV01 bonos')] + dvc_tab[('E6', 'DV01 swap CLP')]).to_numpy()[nc_], color=gr.ROJO, s=16, zorder=5, label='bajo el piso')
+axs[0].set(title='E6: DV01 de la RFL frente al piso del corredor (rojo = bajo el piso)', ylabel='US$ Mill./pb')
+axs[0].legend(fontsize=7)
+for j_, e_ in enumerate(E_C):
+    axs[1].plot(anios_dic, dvc_tab[(e_, 'déficit físico')], color=gr.SERIES[j_], label=f'{e_} déficit físico')
+    axs[1].plot(anios_dic, dvc_tab[(e_, 'no cubierto p95')], color=gr.ROJO, ls='--', lw=1, alpha=0.4 + 0.12 * j_, label='no cubierto p95' if j_ == 0 else None)
+axs[1].set(title='Déficit físico (p50) y no cubierto por swap (rojo, p95)', ylabel='US$ Mill./pb')
+axs[1].legend(ncol=2, fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_corredor_dv01.png')
+display(dvc_tab.loc[sel, ['E6', 'E7']].style.format('{:.2f}')
+        .apply(lambda c_: np.where((c_.name[1].startswith('no cubierto')) & (c_ > 0.05), f'color: {gr.ROJO}; font-weight: bold', ''), axis=0))
+dvc_res.loc[sel].round(2)
+''')
+
+# ======================================================== 7. rutas
+nb.md(r'''
+## Anexo A. Cambio de fondo (multifondos)
+
+### A.1 Montos y activos por ruta
+
+- **Régimen.** MF con costo.
+- **Montos.** $S_{o\to d,t}=|\text{pcje}_t|A_{o,t}A_{d,t}/\sum_{d'}A_{d',t}$ para cada ruta (D/E → A/B/C y su
+  inversa), en el histórico (con $A_{t-1}$ de `flujos`) y en la simulación.
+- **Qué compra y vende cada ruta.** $F^{o\to d}_k=\sum_tS_{o\to d,t}(\tilde w_{d,k,t}-\tilde w_{o,k,t})$.
+- **Timing a $h$ meses.** Diferencia ponderada por monto de los retornos acumulados del destino y del origen. El
+  timing neto descuenta la diferencia incondicional.
+''')
+nb.co('''
+RUTAS = [(o, d) for o in nm.FONDOS for d in nm.FONDOS if (o in 'DE' and d in 'ABC') or (o in 'ABC' and d in 'DE')]
+fi = {f: i for i, f in enumerate(nm.FONDOS)}
+pch = X3['pcje']
+P_h = (fl.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).pivot(index='fecha', columns='fondo', values='patrimonio')[nm.FONDOS].shift().loc[pch.index])
+deflh = (fxm['UF'].loc[pch.index] / uf0 * usd0 * 1e6).to_numpy()
+p_ = pch.to_numpy() / 100
+o_h = np.where(p_[:, None] > 0, np.array([0, 0, 0, 1, 1.0]), np.array([1, 1, 1, 0, 0.0]))
+sd_h = P_h.to_numpy() * (1 - o_h)
+sd_h = sd_h / sd_h.sum(1, keepdims=True)
+S_h = (np.abs(p_)[:, None] * o_h * P_h.to_numpy())[:, :, None] * sd_h[:, None, :] / deflh[:, None, None]
+S_s = sim['S'][0] / defl[:, 1:, None, None]
+v10 = (anio_t >= 2027) & (anio_t <= 2036)
+ruta_tab = pd.DataFrame({f'{o}→{d}': {
+    'hist: US$ Mill./año': S_h[:, fi[o], fi[d]].sum() / (len(S_h) / 12), 'hist: % meses activa': (S_h[:, fi[o], fi[d]] > 0).mean() * 100,
+    'sim 2027–36: US$ Mill./año (p50)': np.median(S_s[:, v10, fi[o], fi[d]].sum(1) / 10),
+    'sim 2027–36: p95': np.percentile(S_s[:, v10, fi[o], fi[d]].sum(1) / 10, 95)} for o, d in RUTAS}).T
+wv = sim['w_mf'][0][:, v10]
+F_ruta = (np.einsum('ntod,ntdk->nodk', S_s[:, v10], wv) - np.einsum('ntod,ntok->nodk', S_s[:, v10], wv)) / 10
+F_ruta_h = (np.einsum('tod,dk->odk', S_h, W_mf.to_numpy()) - np.einsum('tod,ok->odk', S_h, W_mf.to_numpy())) / (len(S_h) / 12)
+tab_ruta = pd.concat({'sim (p50, US$ Mill./año)': pd.DataFrame({f'{o}→{d}': np.median(F_ruta[:, fi[o], fi[d]], 0) for o, d in RUTAS}, index=nm.CATEGORIAS).T,
+                      'histórico (US$ Mill./año)': pd.DataFrame({f'{o}→{d}': F_ruta_h[fi[o], fi[d]] for o, d in RUTAS}, index=nm.CATEGORIAS).T})
+ruta_tab.to_csv(f'{R}/outputs/tablas/r_rutas_montos.csv')
+tab_ruta.to_csv(f'{R}/outputs/tablas/r_rutas_activos.csv')
+fig, axs = plt.subplots(1, 2, figsize=(14, 4.2), sharey=True)
+for ax, (tt, df_r) in zip(axs, [('simulado 2027–2036 (mediana)', tab_ruta.loc['sim (p50, US$ Mill./año)']), ('histórico', tab_ruta.loc['histórico (US$ Mill./año)'])]):
+    bp, bn = np.zeros(len(df_r)), np.zeros(len(df_r))
+    for i, c in enumerate(nm.CATEGORIAS):
+        x_ = df_r[c].to_numpy()
+        ax.bar(range(len(df_r)), np.clip(x_, 0, None), bottom=bp, color=(gr.SERIES + gr.AZULES)[i], label=c)
+        ax.bar(range(len(df_r)), np.clip(x_, None, 0), bottom=bn, color=(gr.SERIES + gr.AZULES)[i])
+        bp += np.clip(x_, 0, None)
+        bn += np.clip(x_, None, 0)
+    ax.axhline(0, color=gr.TINTA2, lw=0.8)
+    ax.set_xticks(range(len(df_r)), df_r.index)
+    ax.set(title=f'Flujo neto por activo de cada ruta, {tt} (US$ Mill./año)')
+    gr.miles(ax)
+axs[0].legend(ncol=5, fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_rutas.png')
+display(ruta_tab.round(1))
+tab_ruta.round(0)
+''')
+nb.co('''
+def cum_h(r_, h_):
+    """Retorno acumulado en los h meses siguientes a t (eje temporal -2). NaN al final de la muestra."""
+    L_ = np.cumsum(np.log1p(r_), axis=-2)
+    o_ = np.full(r_.shape, np.nan)
+    o_[..., :-h_, :] = np.exp(L_[..., h_:, :] - L_[..., :-h_, :]) - 1
+    return o_
+filas = []
+r_h = r_mf_h.loc[pch.index].to_numpy()
+r_s = sim['r_mf'][0].astype(float)
+for h in (1, 3, 12):
+    ch, cs = cum_h(r_h, h), cum_h(r_s, h)
+    for o, d in RUTAS:
+        sh, ss = S_h[:, fi[o], fi[d]], S_s[:, :, fi[o], fi[d]]
+        dh, ds = ch[:, fi[d]] - ch[:, fi[o]], cs[..., fi[d]] - cs[..., fi[o]]
+        mh, ms = ~np.isnan(dh), ~np.isnan(ds)
+        num = np.where(ms, ss * np.nan_to_num(ds), 0).sum(1)
+        dif_s = num / np.maximum(np.where(ms, ss, 0).sum(1), 1e-12)
+        filas.append({'ruta': f'{o}→{d}', 'h': h, 'hist: Δ (pp)': 100 * (sh[mh] * dh[mh]).sum() / sh[mh].sum(),
+                      'hist: timing neto (pp)': 100 * ((sh[mh] * dh[mh]).sum() / sh[mh].sum() - dh[mh].mean()),
+                      'sim: Δ p50 (pp)': 100 * np.median(dif_s), 'sim: timing neto p50 (pp)': 100 * np.median(dif_s - np.nanmean(ds, 1))})
+timing = pd.DataFrame(filas).set_index(['ruta', 'h'])
+timing.to_csv(f'{R}/outputs/tablas/r_timing.csv')
+dif_hq = (r_mf_h['A'] - r_mf_h['E']).shift().loc[pch.index].to_numpy()
+cortes = np.quantile(dif_hq, [0.2, 0.4, 0.6, 0.8])
+qh = np.digitize(dif_hq, cortes)
+qs = np.digitize(np.concatenate([np.zeros((n, 1)), sim['r_mf'][0][:, :-1, 0] - sim['r_mf'][0][:, :-1, 4]], 1), cortes)
+estado = pd.DataFrame({'hist: pcje medio': [pch.to_numpy()[qh == i].mean() for i in range(5)], 'sim: pcje medio': [sim['pcje'][qs == i].mean() for i in range(5)],
+                       'hist: entra a A (US$ Mill./mes)': [S_h[qh == i][:, :, 0].sum(1).mean() for i in range(5)],
+                       'hist: sale de A (US$ Mill./mes)': [S_h[qh == i][:, 0, :].sum(1).mean() for i in range(5)]},
+                      index=['Q1 (A peor)', 'Q2', 'Q3', 'Q4', 'Q5 (A mejor)'])
+estado.to_csv(f'{R}/outputs/tablas/r_estado.csv')
+resumen.update(timing12={r_: float(timing.loc[(r_, 12), 'hist: timing neto (pp)']) for r_ in ['E→A', 'D→A', 'A→E', 'A→D']},
+               timing12_sim={r_: float(timing.loc[(r_, 12), 'sim: timing neto p50 (pp)']) for r_ in ['E→A', 'A→E']},
+               ruta_mayor=ruta_tab['sim 2027–36: US$ Mill./año (p50)'].idxmax(), ruta_mayor_monto=float(ruta_tab['sim 2027–36: US$ Mill./año (p50)'].max()))
+display(estado.round(2))
+timing.query('h == 12').round(2)
+''')
+
+# ======================================================== 10. que desaparece
+nb.md(r'''
+### A.2 Qué desaparece con los FFGG
+
+Compras netas mensuales de renta variable (RVN + RVE) desde abril de 2027, con sus cuatro componentes (flujo neto,
+cambio de fondo, reportafoleo y garantía):
+
+- volatilidad por componente;
+- percentiles extremos;
+- correlación con el retorno de A del mes anterior, que mide la prociclicidad.
+''')
+nb.co('''
+iR = [nm.CATEGORIAS.index(c) for c in nm.RV]
+rv_ = {r_: f_[r_][:, v][:, :, iR].sum((-1, -2)) for r_ in REG}
+r_a = sim['r_mf'][0][:, v, 0]
+def pro(fl_):
+    \"\"\"Mediana entre trayectorias de la correlacion de Spearman entre el flujo de t y el retorno de A en t-1.\"\"\"
+    return np.median([stats.spearmanr(fl_[i_, 1:], r_a[i_, :-1]).statistic for i_ in range(n)])
+series = {'MF con costo': rv_['MF con costo'], 'MF con costo sin cambio de fondo': f_['MF con costo'][:, v][:, :, iR][..., [0, 2, 3]].sum((-1, -2)),
+          'FFGG con costo': rv_['FFGG con costo']}
+desap = pd.DataFrame({'desv. mensual (p50)': {k: np.median(x.std(1)) for k, x in series.items()},
+                      'p1 mensual': {k: np.median(np.percentile(x, 1, 1)) for k, x in series.items()},
+                      'p99 mensual': {k: np.median(np.percentile(x, 99, 1)) for k, x in series.items()},
+                      'ρ con r_A(t−1)': {k: pro(x) for k, x in series.items()}})
+var_sw = np.median(f_['MF con costo'][:, v][:, :, iR][..., 1].sum(-1).var(1) / rv_['MF con costo'].var(1)) * 100
+comp_rv = pd.concat({r_: pd.DataFrame({'desv. mensual': f_[r_][:, v][:, :, iR].sum(2).std(1).mean(0)}, index=mo.FLUJOS) for r_ in REG})
+desap.to_csv(f'{R}/outputs/tablas/r_que_desaparece.csv')
+comp_rv.to_csv(f'{R}/outputs/tablas/r_componentes_rv.csv')
+resumen.update(var_sw=float(var_sw), desv_rv={k: float(x) for k, x in desap['desv. mensual (p50)'].items()},
+               rho_rv={k: float(x) for k, x in desap['ρ con r_A(t−1)'].items()})
+v10b = v & (anio_t <= 2036)
+fig, ax = plt.subplots(figsize=(9, 3.8))
+for r_ in RC:
+    x_ = f_[r_][:, v10b][:, :, iR].sum((-1, -2)).ravel()
+    k_ = stats.gaussian_kde(x_)
+    g_x = np.linspace(np.percentile(x_, 0.5), np.percentile(x_, 99.5), 400)
+    ax.plot(g_x, k_(g_x), color=COL[r_], label=LAB[r_])
+ax.set(title='Densidad del flujo mensual hacia renta variable, abr-27 a dic-36 (US$ Mill.)', yticks=[])
+ax.legend(fontsize=7)
+gr.guardar(fig, f'{R}/outputs/figuras/r_kde_rv.png')
+print(f'Varianza del cambio de fondo / varianza del flujo MF hacia RV (mediana): {var_sw:.0f}%')
+display(comp_rv.round(0))
+desap.round(2)
+''')
+
+# ======================================================== anexo B. garantias
+nb.md(r'''
+## Anexo B. Garantías de los swaps USD
+
+Solo los swaps USD postean garantía: $g_{USD}=\max(-\text{MtM}_{USD},0)$ y $g_{CLP}=0$.
+
+- Si $g$ sube, el aumento se financia vendiendo según `regla_garantia`: en E6–E10 y en D–E, primero la RFL con
+  duración < 5 y luego RVE; en E1–E5 y en A–C, primero RVE y luego RFL. Si no alcanza, se vende el resto a prorrata.
+  Postear en US\$ es comprar spot.
+- Si $g$ baja por P&L, lo devuelto va a caja y entra al flujo neto del mes siguiente.
+- El MtM USD positivo no es utilizable: no se invierte ni renta.
+
+Con `rfe_cuadre_dv01` = 1 el libro USD es chico, de modo que estas cifras son de segundo orden.
+''')
+nb.co('''
+display(der_reg[GAR_C].round(1))
+fig, axs = plt.subplots(1, 2, figsize=(14, 3.6))
+for r_ in RC:
+    gr.abanico(axs[0], anios_dic, gpo_d[r_], COL[r_], LAB[r_], bandas=((5, 95),))
+    gr.abanico(axs[1], anios_dic, an_(ven_m[r_].sum(-1)), COL[r_], LAB[r_], bandas=((5, 95),))
+axs[0].set(title='Garantía posteada en diciembre (US$ Mill.)')
+axs[1].set(title='Venta de activos para postear garantía (US$ Mill./año)')
+for ax in axs:
+    ax.legend(fontsize=7)
+    gr.miles(ax)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_garantias.png')
+der.loc[sel, [c_ for c_ in der.columns if 'garant' in c_ or 'no utilizable' in c_ or 'spot' in c_]].round(1)
+''')
+
+# ======================================================== 11. sintesis
+nb.md(r'''
+## 9. Síntesis
+
+Las cifras clave quedan en `outputs/tablas/resumen.json`. El informe HTML y el artículo se generan a partir de ellas
+y de las tablas y figuras de `outputs/`.
+''')
+nb.co('''
+nf_y = np.median(anual((sim['nf_fg'][0].sum(-1) / defl[:, 1:])[..., None])[..., 0], 0)
+resumen.update(anio_nf_negativo=next((y for y, x in zip(anios_dic, nf_y) if x < 0), None), n=n, escenario='calce', theta=theta_t0.tolist(),
+               n_rp_2080=float(np.median(sim['n_rp'][:, -1])), n_nj_2080=float(np.median(sim['n_nj'][:, -1])))
+json.dump(resumen, open(f'{R}/outputs/tablas/resumen.json', 'w'), indent=1, ensure_ascii=False, default=float)
+pd.Series({k: v_ for k, v_ in resumen.items() if not isinstance(v_, dict)}).to_frame('valor')
+''')
+nb.guardar(sys.argv[1] + '/jupyter/02_resultados.ipynb')

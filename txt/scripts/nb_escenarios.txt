@@ -1,0 +1,507 @@
+# Script propio (Claude): genera jupyter/03_escenarios_emision.ipynb (Parte I: escenarios de emision).
+import sys
+sys.path.insert(0, sys.argv[1] + '/scripts')
+from nb_util import NB, CABECERA
+
+nb = NB()
+nb.md(r'''
+# 03 · Parte I: la oferta de bonos como hilo conductor
+
+La emisión de RFG y RFC decide cuánto del objetivo de los FFGG cabe en bonos locales, cuánta duración pueden tomar
+E6–E10 y, por lo tanto, cuánto swap CLP necesitan y cuánto LED consumen. Este cuaderno compara cuatro escenarios de
+oferta con la misma demografía, los mismos mercados y la misma semilla:
+
+| Escenario | Emisión por tipo $c$ (RFG, RFC) y tramo $j$ |
+|---|---|
+| **1%**, **3%**, **6%** | $E_{Y,c,j}=E_{0,c,j}(1+g)^t\,e^{d_{t,c,j}}$, $d_t=b\,d_{t-1}+\varepsilon_t$, con $g$ = 1%, 3% (`g_emision`) y 6% |
+| **calce** | $E_c=\max\big(\text{Dem}_c/\theta_c-\text{stock vivo}_c,\;0\big)/\text{UF}$, repartida por tramo según $E_0$ |
+
+En el calce, $\text{Dem}_c=\sum_\ell A_\ell\,w^\star_{\ell,c}$ es el objetivo RFG y RFC de los FFGG con costo (antes de la
+conversión, el de los MF) y $\theta_c$ la participación AFP del $t_0$: es la emisión que mantiene a las AFP con la
+misma fracción del stock. Su tasa de crecimiento implícita responde cuánto debería crecer la oferta.
+
+**Diseño.** El modelo calibrado se lee de `data/interim/modelo.pkl` (notebook 02). El calce se lee de
+`data/interim/sim.npz`, que es la simulación de la Parte II (notebook 02); los escenarios 1%, 3% y 6% se simulan aquí
+con el mismo generador y la misma semilla, de modo que retornos, tasas, demografía, cambio de fondo y shocks del
+AR(1) son los mismos y solo cambia la emisión. Se reporta la variante con costo de los FFGG.
+
+**Métricas** (mediana de las trayectorias en cada diciembre, US\$ Mill. reales de $t_0$):
+
+| Métrica | Definición |
+|---|---|
+| Emisión | Monto emitido de RFG y RFC en el año |
+| Stock de mercado | Valor de la escalera completa (RFG UF, RFG pesos, RFC UF) |
+| Participación máxima | Mayor participación FFGG en una celda rol × nodo DV01 |
+| RFL que no cupo | Compras RFL que no caben en el stock libre y quedan en IIF, % del AUM FFGG |
+| Duración | RFL de E6 frente al piso del corredor; media de E1–E5 |
+| Déficit DV01 | $\sum_{\ell=6}^{10}\max(\text{DV01}^{piso}_\ell-\text{DV01}^{bonos}_\ell,0)$ y el no cubierto por swap CLP |
+| Swap CLP | DV01 del libro CLP de los FFGG |
+| LED E6 | $\text{EME}/V$ de E6 (% del fondo) y fracción de trayectorias en el techo de 2,5% |
+| Forward UF | Nocional vendido de UF (% del AUM) y su P&L anual (pb del AUM) |
+
+**Densidades de flujos** (FFGG con costo, por trayectoria): el traspaso de la conversión del 31-03-2027 y los flujos
+anuales de 2027 (abril a diciembre), 2030, 2035, 2040, 2050 y 2075.
+
+- **Renta fija local y otros activos:** compra neta por categoría (RFG, RFC, RVN, RVE, RFE, AA, IIF). En cada año, la
+  suma de enero a diciembre del flujo neto prorrateado, el reportafoleo y la venta por garantía. En la conversión, la
+  cartera FFGG recién reportafoleada menos la cartera MF del mismo día:
+  $\Delta_k=\sum_\ell A_\ell w_{\ell,k}-\sum_fA_fw_{f,k}$.
+- **Cobertura UF:** variación del nocional vendido en forwards UF/CLP entre diciembres; en la conversión, UF vendidas
+  por los FFGG menos las de los MF al 31-03-2027.
+- **Cobertura USD:** variación del nocional vendido en NDF entre diciembres, y compra spot neta de US\$ de los swaps
+  USD (posteo de garantía menos devoluciones y menos el MtM cobrado al vencer). En la conversión, cobertura NDF de los
+  FFGG menos la de los MF en abril de 2027; la conversión no mueve spot de US\$ (cero).
+
+En 2027 la variación de nocionales se mide desde la cartera FFGG que deja la conversión, de modo que el traspaso de
+marzo queda solo en su columna.
+''')
+nb.co(CABECERA + '''
+import gc, os, time
+from scipy import stats
+import retornos as rt
+M = pd.read_pickle(f'{R}/data/interim/modelo.pkl')
+fechas, m_conv, uf0, usd0, cart = M['fechas'], M['m_conv'], M['uf0'], M['usd0'], M['cart']
+T = len(fechas) - 1
+tc = pd.Timestamp(par['fecha_conversion'])
+md = [m for m in range(T + 1) if fechas[m].month == 12 and fechas[m].year >= tc.year]
+meses_lp = [m_conv] + md
+il = [meses_lp.index(m) for m in md]
+anios_dic = [fechas[m].year for m in md]
+etq = [f'dic-{y % 100:02d}' if y < 2100 else f'dic-{y}' for y in anios_dic]
+sel = [f'dic-{y % 100:02d}' if y < 2100 else f'dic-{y}' for y in [2027, 2030, 2035, 2040, 2050, 2060, 2070, 2080, 2090, 2100]]
+anio_m = fechas[1:].year.to_numpy()
+n = int(par['n_trayectorias'])
+G = {'1%': 0.01, '3%': float(par['g_emision']), '6%': 0.06, 'calce': None}
+YD = [2027, 2030, 2035, 2040, 2050, 2075]
+PER = ['conversión mar-27'] + [str(y_) for y_ in YD]
+mY = [md[anios_dic.index(y_)] for y_ in YD]
+m0 = [md[anios_dic.index(y_) - 1] if y_ > anios_dic[0] else m_conv for y_ in YD]
+GR = {'RFG': ['RFG'], 'RFC': ['RFC'], 'RVN': ['RVN'], 'RVE': nm.RVE, 'RFE': nm.RFE, 'AA': ['AA'], 'IIF': ['IIF']}
+iX = [nm.CATEGORIAS.index(c_) for c_ in nm.RVE + nm.RFE]
+iR = [nm.CATEGORIAS.index(c_) for c_ in nm.RFL]
+PERP = ['t0 (MF)'] + [str(y_) for y_ in YD]
+TIPP = ['RFG', 'RFC', 'RFL']
+TRM = N['tramos_indice'].query('tipo_activo == "RFG"').sort_values('tramo')
+LTR = [f"{int(a_)}–{int(b_)}" if b_ < 99 else f"{int(a_)}+" for a_, b_ in zip(TRM['plazo_desde'], TRM['plazo_hasta'])]
+anios_d = list(range(fechas[1].year, fechas[-1].year + 1))
+CMP = ['flujo neto', 'cupón', 'vencimiento', 'compra/venta neta', 'rentabilidad']
+FASES = {'conversión mar-27': None, 'transitorio 1 (abr–sep 27)': ('2027-04-30', '2027-09-30'),
+         'transitorio 2 (oct 27–mar 28)': ('2027-10-31', '2028-03-31'), 'permanente (abr–dic 28)': ('2028-04-30', '2028-12-31')}
+vf = (fechas[1:] >= pd.Timestamp('2026-12-31')) & (fechas[1:] <= pd.Timestamp('2029-12-31'))
+COLG = {'1%': gr.AZULES[1], '3%': gr.AZULES[3], '6%': gr.AZULES[5], 'calce': gr.SERIES[1]}
+theta = M['theta']
+LBL = {k_: f'g = {k_}' if k_ != 'calce' else 'calce (participación del t0)' for k_ in G}
+lim_e6 = float(N['otros_limites_ffgg'].query('limite == "LED" and etapa_desde == 6')['valor'].iloc[0])
+shock = float(M['P']['shock_led_pb'])
+print(f'T = {T} meses; diciembres {anios_dic[0]}–{anios_dic[-1]}; escenarios g: 1%, {G["3%"]:.0%}, 6% y calce con θ = {theta.round(3)} (RFG, RFC)')
+''')
+nb.md(r'''
+## 1. Métricas por escenario
+
+`metricas` es una función propia: toma las salidas de una simulación (un `dict` o el `npz` del calce) y devuelve
+(i) los flujos anuales por trayectoria para las densidades, (ii) las medianas por diciembre y (iii) el LED fondo por
+fondo. El deflactor lleva pesos corrientes a US\$ Mill. reales de $t_0$:
+$\text{defl}_t=\text{UF}_t/\text{UF}_0\cdot\text{USD}_0\cdot10^6$. El LED por etiqueta es
+$\text{EME}=\Delta\,(|\text{DV01}^{CLP}|+|\text{DV01}^{USD}|)$ con $\Delta$ = `shock_led_pb`; el DV01 CLP es el del libro
+de swaps de la etiqueta y el USD sale de la EME medida en el enganche.
+''')
+nb.co('''
+def metricas(s_):
+    """Funcion propia: flujos por trayectoria en la conversion y en los anios YD ({flujo: (n, len(PER))}), medianas por diciembre de
+    las metricas de oferta, duracion, DV01, LED y forward UF (FFGG con costo), y LED por etiqueta. US$ Mill. reales de t0."""
+    defl_ = s_['uf'] / uf0 * usd0 * 1e6
+    dfl_ = defl_[:, md]
+    md_t = np.array(md) - 1
+    post_ = np.arange(1, T + 1) > m_conv
+    anual_ = lambda x_: np.stack([x_[:, (anio_m == y_) & post_].sum(1) for y_ in YD], 1)
+    A_ = s_['A_fg'][0][:, md].sum(-1) / dfl_
+    fuera_m = s_['fuera_fg'][0] / defl_[:, 1:]
+    fuera_y = np.stack([fuera_m[:, anio_m == y_].sum(1) for y_ in anios_dic], 1)
+    pfw_y = np.stack([(s_['pfwd_fg'][0] / defl_[:, 1:])[:, (anio_m == y_) & post_].sum(1) for y_ in anios_dic], 1)
+    part_ = np.median(s_['part_fg'][0][:, il], 0).reshape(len(il), -1).max(1) * 100
+    dvc_ = s_['dvc_fg'][0][:, md][:, :, 5:] / dfl_[..., None, None]
+    def_f = np.maximum(dvc_[..., 0] - dvc_[..., 1], 0).sum(-1)
+    def_n = np.maximum(dvc_[..., 0] - dvc_[..., 1] - dvc_[..., 2], 0).sum(-1)
+    led6 = s_['lp_led'][0][:, il, 5]
+    dur_ = s_['lp_dur'][0][:, il]
+    fl_ = s_['flujo_fg'][0].sum(-1) / defl_[:, 1:, None]
+    flu = {k_: anual_(fl_[..., [nm.CATEGORIAS.index(c_) for c_ in cs_]].sum(-1)) for k_, cs_ in GR.items()}
+    cv_ = s_['conversion'][0] / defl_[:, [m_conv]]
+    conv = {k_: cv_[:, [nm.CATEGORIAS.index(c_) for c_ in cs_]].sum(-1) for k_, cs_ in GR.items()}
+    fw_ = s_['fwd_fg'][0] / defl_
+    flu['forward UF'] = fw_[:, mY] - fw_[:, m0]
+    conv['forward UF'] = fw_[:, m_conv] - s_['fwd_mf'][0][:, m_conv] / defl_[:, m_conv]
+    cb_, cbm_ = np.zeros((n, T + 1)), np.zeros((n, T + 1))
+    cb_[:, 1:] = s_['cob_fg'][0] * s_['tc'][:, :-1] / defl_[:, :-1]
+    cbm_[:, 1:] = s_['cob_mf'][0] * s_['tc'][:, :-1] / defl_[:, :-1]
+    flu['NDF'] = cb_[:, mY] - cb_[:, [m_ + 1 if m_ == m_conv else m_ for m_ in m0]]
+    conv['NDF'] = cb_[:, m_conv + 1] - cbm_[:, m_conv + 1]
+    ga_, gm_ = s_['gar_fg'][0], s_['gar_mf'][0]
+    sp_fg = fl_[..., iX].sum(-1) + (ga_[..., 0] - ga_[..., 1] - ga_[..., 2]) / defl_[:, 1:]
+    sp_mf = s_['flujo_mf'][0][..., iX, :].sum((-1, -2)) / defl_[:, 1:] + (gm_[..., 0] - gm_[..., 1] - gm_[..., 2]) / defl_[:, 1:]
+    flu['spot USD'] = anual_(sp_fg)
+    conv['spot USD'] = cv_[:, iX].sum(-1)
+    flu = {k_: np.concatenate([conv[k_][:, None], x_], 1) for k_, x_ in flu.items()}
+    # participacion en el stock de la escalera
+    pt_ = s_['pt_fg'][0]
+    part = {k_: np.concatenate([s_['pt_mf'][0][:, [0], j_], pt_[:, mY, j_]], 1) * 100 for j_, k_ in enumerate(TIPP)}
+    pq = np.percentile(pt_[:, md], [5, 50, 95], axis=0) * 100
+    ptr = np.median(s_['ptr_fg'][0][:, il], 0) * 100
+    # flujos USD mensuales de la serie AFP (MF hasta la conversion, FFGG despues) y por fase de cobertura
+    t_ = np.arange(T)
+    Nm_ = np.where(np.arange(T + 1)[None] < m_conv, np.roll(cbm_, -1, 1), np.roll(cb_, -1, 1))[:, :T + 1]
+    dN_ = np.diff(Nm_, axis=1)
+    sp_ = np.where(t_[None] < m_conv, sp_mf, sp_fg)
+    fase_ = {}
+    for f_, rg_ in FASES.items():
+        if rg_ is None:
+            fase_[f_] = np.stack([conv['NDF'], conv['spot USD']], 1)
+        else:
+            msk_ = (fechas[1:] >= pd.Timestamp(rg_[0])) & (fechas[1:] <= pd.Timestamp(rg_[1]))
+            fase_[f_] = np.stack([dN_[:, msk_].sum(1), sp_[:, msk_].sum(1)], 1)
+    usd_m = np.stack([np.percentile(x_[:, vf], [5, 50, 95], axis=0) for x_ in [dN_, sp_]])
+    # descomposicion del cambio del valor de la RFL (serie AFP)
+    def dsc(k_):
+        V_ = s_[f'rfl_{k_}'][0] / defl_
+        fl2 = s_[f'flujo_{k_}'][0][..., iR, :].sum((-1, -2)) / defl_[:, 1:]
+        fnd_ = s_[f'fnd_{k_}'][0] / defl_[:, 1:]
+        am_ = s_[f'amort_{k_}'][0] / defl_[:, 1:]
+        cp_ = s_[f'cupon_{k_}'][0] / defl_[:, 1:] - am_
+        dV_ = np.diff(V_, axis=1)
+        return np.stack([fnd_, -cp_, -am_, fl2 - fnd_, dV_ - fl2 + cp_ + am_], -1), dV_
+    dmf_, dVmf_ = dsc('mf')
+    dfg_, dVfg_ = dsc('fg')
+    cvr_ = s_['rfl_fg'][0][:, m_conv] / defl_[:, m_conv] - s_['rfl_mf'][0][:, m_conv] / defl_[:, m_conv]
+    da_ = np.where((t_ < m_conv)[None, :, None], dmf_, dfg_)
+    da_[:, m_conv - 1, 3] += cvr_
+    desc = np.stack([da_[:, anio_m == y_].sum(1).mean(0) for y_ in anios_d])
+    Al_ = s_['A_fg'][0][:, md] / dfl_[..., None]
+    lim_ = cart['led_q'][s_['q_lab'][md]]
+    eme_ = s_['lp_led'][0][:, il] * lim_[None] * Al_
+    dvcl_ = np.abs(s_['dvc_fg'][0][:, md][..., 2]) / dfl_[..., None]
+    dvul_ = np.maximum(eme_ / shock - dvcl_, 0.0)
+    led_lab = pd.concat({e_: pd.DataFrame({'AUM': np.median(Al_[..., j_], 0), 'DV01 CLP': np.median(dvcl_[..., j_], 0), 'DV01 USD': np.median(dvul_[..., j_], 0),
+                                           'EME': np.median(eme_[..., j_], 0), 'EME/V (%)': np.median(eme_[..., j_] / Al_[..., j_], 0) * 100,
+                                           'techo (%)': lim_[:, j_] * 100}, index=etq) for j_, e_ in enumerate(nm.ETAPAS)}, axis=1)
+    led_tot = pd.DataFrame({'AUM': np.median(Al_.sum(-1), 0), 'DV01 CLP': np.median(dvcl_.sum(-1), 0), 'DV01 USD': np.median(dvul_.sum(-1), 0),
+                            'EME': np.median(eme_.sum(-1), 0), 'EME/V (%)': np.median(eme_.sum(-1) / Al_.sum(-1), 0) * 100}, index=etq)
+    met = pd.DataFrame({'emisión RFG + RFC (US$ Mill.)': np.median(s_['emision'][:, md_t].sum(-1) / dfl_, 0),
+                        'stock RFL de mercado (US$ Mill.)': np.median(s_['mv_mkt'][:, md].sum(-1) / dfl_, 0),
+                        'AUM FFGG (US$ Mill.)': np.median(A_, 0),
+                        'participación FFGG máx. por celda (%)': part_,
+                        'RFL que no cupo (% del AUM)': np.median(fuera_y / A_, 0) * 100,
+                        'duración E6 (años)': np.median(dur_[..., 5], 0),
+                        'duración E1–E5 (años)': np.median(dur_[..., :5].mean(-1), 0),
+                        'déficit DV01 físico E6–E10 (US$ Mill./pb)': np.median(def_f, 0),
+                        'no cubierto E6–E10, p95 (US$ Mill./pb)': np.percentile(def_n, 95, 0),
+                        'DV01 swap CLP FFGG (US$ Mill./pb)': np.median(s_['dv_fg'][0][:, md, 0] / dfl_, 0),
+                        'LED E6 (% del fondo)': np.median(led6, 0) * lim_e6 * 100,
+                        'E6 en el techo del LED (% tray.)': (led6 >= 0.99).mean(0) * 100,
+                        'forward UF vendido (% del AUM)': np.median(fw_[:, md] / A_, 0) * 100,
+                        'P&L forward UF (pb del AUM)': np.median(pfw_y / A_, 0) * 1e4}, index=etq)
+    return flu, met, led_lab, led_tot, dict(part=part, pq=pq, ptr=ptr, fase=fase_, usd_m=usd_m, desc=desc)
+FLU, MET, LLAB, LTOT, EX = {}, {}, {}, {}, {}
+FLU['calce'], MET['calce'], LLAB['calce'], LTOT['calce'], EX['calce'] = metricas(np.load(f'{R}/data/interim/sim.npz'))
+MET['calce'].loc[sel].round(2)
+''')
+nb.md(r'''
+## 2. Simulación de los escenarios 1%, 3% y 6%
+
+Se usan los mismos bloques y semillas que en el notebook 02 (`SeedSequence(semilla).spawn(bloques_simulacion)`), en
+paralelo en `procesos` núcleos. Las salidas completas no se guardan; solo las métricas y los flujos de las densidades.
+''')
+nb.co('''
+procesos = int(par['procesos']) or os.cpu_count()
+for k_ in ['1%', '3%', '6%']:
+    t_ = time.time()
+    s_ = mo.simular_paralelo(M['est'], fechas, m_conv, M['cop_r'], M['merc'], dict(cart, escalera=dict(cart['escalera'], g=G[k_], theta=None)),
+                             M['demo'], M['P'], M['cop_p'], M['r_ini'], meses_lp, n, int(par['bloques_simulacion']), procesos)
+    FLU[k_], MET[k_], LLAB[k_], LTOT[k_], EX[k_] = metricas(s_)
+    del s_
+    gc.collect()
+    print(f'g = {k_}: {time.time() - t_:.0f} s con {procesos} procesos')
+esc = pd.concat({c_: pd.DataFrame({k_: MET[k_][c_] for k_ in G}) for c_ in MET['3%'].columns}, axis=1)
+esc.to_csv(f'{R}/outputs/tablas/r_escenarios_emision.csv')
+''')
+nb.md(r'''
+## 3. Comparación
+
+El orden de las columnas es 1%, 3%, 6% y calce dentro de cada métrica. En rojo, la duración de E6 bajo el piso del
+corredor, el déficit no cubierto por swap y E6 en el techo del LED. Al final, la tasa de crecimiento real anual de la
+emisión de calce por tramos de años.
+''')
+nb.co('''
+piso6 = float(N['corredor_duracion'].query('etapa == 6')['dur_min'].iloc[0])
+def rojo_(c_):
+    """Funcion propia: estilo rojo para las celdas que violan o tocan un limite."""
+    m_ = {'duración E6 (años)': c_ < piso6 - 1e-6, 'no cubierto E6–E10, p95 (US$ Mill./pb)': c_ > 0.05,
+          'LED E6 (% del fondo)': c_ >= 0.995 * lim_e6 * 100}.get(c_.name[0], np.zeros(len(c_), bool))
+    return np.where(m_, f'color: {gr.ROJO}; font-weight: bold', '')
+display(esc.loc[sel].style.format('{:,.2f}').apply(rojo_, axis=0))
+anio_sat = {k_: next((int(y_) for y_, z_ in zip(anios_dic, MET[k_]['participación FFGG máx. por celda (%)']) if z_ > 95), None) for k_ in G}
+anio_techo = {k_: next((int(y_) for y_, z_ in zip(anios_dic, MET[k_]['E6 en el techo del LED (% tray.)']) if z_ >= 50), None) for k_ in G}
+anio_piso = {k_: next((int(y_) for y_, z_ in zip(anios_dic, MET[k_]['duración E6 (años)']) if z_ < piso6 - 1e-6), None) for k_ in G}
+res_esc = {k_: dict(anio_saturacion=anio_sat[k_], anio_techo_e6=anio_techo[k_], anio_bajo_piso_e6=anio_piso[k_],
+                    **{f'{c_}|{f_}': float(MET[k_].loc[f_, c_]) for c_ in MET[k_].columns for f_ in ['dic-27', 'dic-30', 'dic-40', 'dic-50', 'dic-70', 'dic-2100']})
+           for k_ in G}
+em_c = MET['calce']['emisión RFG + RFC (US$ Mill.)']
+cagr = lambda a_, b_: float((em_c[f'dic-{b_ % 100:02d}' if b_ < 2100 else f'dic-{b_}'] / em_c[f'dic-{a_ % 100:02d}']) ** (1 / (b_ - a_)) - 1)
+req = pd.Series({'2027–2050': cagr(2027, 2050), '2050–2075': cagr(2050, 2075), '2075–2100': cagr(2075, 2100), '2027–2100': cagr(2027, 2100)}, name='crecimiento real anual de la emisión que calza')
+json.dump(dict(escenarios=res_esc, piso_e6=piso6, g=G, theta=theta.tolist(), crecimiento_calce=req.to_dict(), YD=YD,
+               emision_calce={f_: float(em_c[f_]) for f_ in ['dic-27', 'dic-30', 'dic-40', 'dic-50', 'dic-75', 'dic-2100']},
+               emision_base={f_: float(MET['3%'].loc[f_, 'emisión RFG + RFC (US$ Mill.)']) for f_ in ['dic-27', 'dic-30', 'dic-40', 'dic-50', 'dic-75', 'dic-2100']}),
+          open(f'{R}/outputs/tablas/resumen_escenarios.json', 'w'), indent=1, ensure_ascii=False)
+display((req * 100).round(2).to_frame('%'))
+pd.DataFrame({'saturación (part. > 95%)': anio_sat, 'E6 bajo el piso (p50)': anio_piso, 'E6 en el techo del LED (> 50% tray.)': anio_techo}).T
+''')
+nb.co('''
+cols = ['emisión RFG + RFC (US$ Mill.)', 'stock RFL de mercado (US$ Mill.)', 'participación FFGG máx. por celda (%)', 'RFL que no cupo (% del AUM)',
+        'duración E6 (años)', 'déficit DV01 físico E6–E10 (US$ Mill./pb)', 'DV01 swap CLP FFGG (US$ Mill./pb)', 'LED E6 (% del fondo)']
+fig, axs = plt.subplots(2, 4, figsize=(18, 7.2), sharex=True)
+for ax, c_ in zip(axs.ravel(), cols):
+    for k_ in G:
+        ax.plot(anios_dic, MET[k_][c_], color=COLG[k_], lw=1.8, label=LBL[k_])
+    ax.set(title=c_)
+    if 'US$ Mill.)' in c_:
+        gr.miles(ax)
+axs[1, 0].axhline(piso6, color=gr.ROJO, ls=':', lw=1, label='piso del corredor')
+axs[1, 3].axhline(lim_e6 * 100, color=gr.ROJO, ls=':', lw=1, label='techo LED')
+for k_ in G:
+    b_ = MET[k_]['duración E6 (años)'].to_numpy() < piso6 - 1e-6
+    axs[1, 0].scatter(np.array(anios_dic)[b_], MET[k_]['duración E6 (años)'].to_numpy()[b_], color=gr.ROJO, s=10, zorder=5)
+    t_ = MET[k_]['LED E6 (% del fondo)'].to_numpy() >= 0.995 * lim_e6 * 100
+    axs[1, 3].scatter(np.array(anios_dic)[t_], MET[k_]['LED E6 (% del fondo)'].to_numpy()[t_], color=gr.ROJO, s=10, zorder=5)
+axs[0, 0].legend(fontsize=8)
+axs[1, 0].legend(fontsize=7)
+axs[1, 3].legend(fontsize=7)
+fig.suptitle('Escenarios de emisión (mediana, FFGG con costo; rojo = bajo el piso o en el techo)', y=1.0)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_escenarios_emision.png')
+''')
+nb.md(r'''
+### 3.1 LED fondo por fondo
+
+Para cada etiqueta, en cada diciembre tras el enganche, $\text{EME}/V$ frente a su techo (3% en E1–E5, 2,5% en
+E6–E10). El total de los FFGG usa poco de su techo; el límite se mide por fondo y E6 concentra el swap CLP. Medianas
+por trayectoria; US\$ Mill. reales de $t_0$; DV01 en US\$ Mill./pb.
+''')
+nb.co('''
+led_lab = pd.concat(LLAB, axis=1)
+led_tot = pd.concat(LTOT, axis=1)
+led_lab.to_csv(f'{R}/outputs/tablas/r_led_etiqueta.csv')
+led_tot.to_csv(f'{R}/outputs/tablas/r_led_total.csv')
+display(led_tot.loc[sel].style.format('{:,.2f}'))
+e6_ = pd.concat({k_: LLAB[k_]['E6'][['DV01 CLP', 'EME/V (%)']] for k_ in G}, axis=1)
+e6_.loc[sel].style.format('{:,.2f}').apply(lambda c_: np.where((c_.name[1] == 'EME/V (%)') & (c_ >= 0.995 * lim_e6 * 100), f'color: {gr.ROJO}; font-weight: bold', ''), axis=0)
+''')
+nb.md(r'''
+## 4. Densidades de los flujos anuales
+
+Densidad kernel gaussiana (regla de Scott) del flujo por trayectoria, por escenario; la línea punteada es la
+mediana. La primera columna es el traspaso de la conversión del 31-03-2027; las demás, el flujo anual (2027 desde
+abril). Si en un escenario y período el flujo es igual en todas las trayectorias, se marca solo la mediana.
+`densidades` es una función propia. La tabla da los percentiles 5, 50 y 95.
+''')
+nb.co('''
+def densidades(claves, archivo, xlabel):
+    """Funcion propia: grilla de densidades (filas = claves de FLU, columnas = periodos PER) por escenario."""
+    fig, axs = plt.subplots(len(claves), len(PER), figsize=(22, 3.1 * len(claves)), squeeze=False)
+    for c_, k_f in enumerate(claves):
+        for i_, y_ in enumerate(PER):
+            ax = axs[c_, i_]
+            x_all = np.concatenate([FLU[k_][k_f][:, i_] for k_ in G])
+            g_x = np.linspace(np.percentile(x_all, 0.5), np.percentile(x_all, 99.5), 400)
+            for k_ in G:
+                x_ = FLU[k_][k_f][:, i_]
+                if np.std(x_) > 1e-9 * (1 + np.abs(np.median(x_))):
+                    ax.plot(g_x, stats.gaussian_kde(x_)(g_x), color=COLG[k_], lw=1.8, label=LBL[k_])
+                ax.axvline(np.median(x_), color=COLG[k_], ls=':', lw=1)
+            ax.set(title=f'{k_f} · {y_}', yticks=[])
+            ax.axvline(0, color=gr.TINTA2, lw=0.6)
+            gr.miles(ax, 'x')
+            ax.xaxis.set_major_locator(plt.MaxNLocator(4))
+    axs[0, 0].legend(fontsize=8)
+    fig.supxlabel(xlabel)
+    fig.tight_layout()
+    gr.guardar(fig, f'{R}/outputs/figuras/{archivo}')
+FK = list(FLU['calce'])
+dens = pd.concat({(f_, y_, k_): pd.Series(np.percentile(FLU[k_][f_][:, i_], [5, 50, 95]), index=['p5', 'p50', 'p95'])
+                  for f_ in FK for i_, y_ in enumerate(PER) for k_ in G}, axis=1).T.rename_axis(['tipo', 'periodo', 'escenario'])
+dens.to_csv(f'{R}/outputs/tablas/r_densidad_flujos.csv')
+np.savez_compressed(f'{R}/data/interim/flujos_escenarios.npz', **{f"{k_.replace('%', 'pct')}|{f_}": FLU[k_][f_] for k_ in G for f_ in FK})
+densidades(['RFG', 'RFC'], 'r_densidad_flujos.png', 'compra neta anual de los FFGG (US$ Mill. reales de t0)')
+''')
+nb.md(r'''
+### 4.1 Coberturas: forwards UF, NDF y spot de US\$
+
+- **forward UF:** variación del nocional de UF vendido a plazo entre diciembres (> 0 vende más UF a plazo); en la
+  conversión, FFGG menos MF.
+- **NDF:** variación del nocional de US\$ vendido a plazo entre diciembres (> 0 vende más US\$ a plazo); en la
+  conversión, FFGG menos MF.
+- **spot USD:** compra spot neta de US\$ de los swaps USD en el año (cero en la conversión).
+''')
+nb.co('''
+densidades(['forward UF', 'NDF', 'spot USD'], 'r_densidad_coberturas.png', 'US$ Mill. reales de t0 por año')
+dens.loc[['forward UF', 'NDF', 'spot USD']].unstack('escenario').round(0)
+''')
+nb.md(r'''
+### 4.2 Compras spot netas de los otros activos
+
+Compra neta anual (compras menos ventas spot) de renta variable nacional (RVN), renta variable extranjera (RVE),
+renta fija extranjera (RFE), alternativos (AA) e IIF. Lo que no cabe en el stock de bonos locales queda en IIF.
+''')
+nb.co('''
+densidades(['RVN', 'RVE', 'RFE', 'AA', 'IIF'], 'r_densidad_otros.png', 'compra neta anual de los FFGG (US$ Mill. reales de t0)')
+dens.loc[['RFG', 'RFC', 'RVN', 'RVE', 'RFE', 'AA', 'IIF']].unstack('escenario').round(0)
+''')
+nb.md(r'''
+### 4.3 Participación de las AFP en el stock de bonos locales
+
+Participación = valor de la tenencia (sin CFI) / valor de mercado de la escalera, en %, para RFG, RFC y el total RFL.
+En el $t_0$ es la de los MF; después, la de los FFGG con costo. Densidades por escenario en el $t_0$ y en cada diciembre
+de 2027, 2030, 2035, 2040, 2050 y 2075; mediana y p5–p95 por diciembre; y heatmap de la mediana por tipo y tramo de
+plazo al vencimiento (tramos de `tramos_indice`) y año proyectado, un panel por escenario.
+''')
+nb.co('''
+part_d = pd.concat({(t_, p_, k_): pd.Series(np.percentile(EX[k_]['part'][t_][:, i_], [5, 50, 95]), index=['p5', 'p50', 'p95'])
+                    for t_ in TIPP for i_, p_ in enumerate(PERP) for k_ in G}, axis=1).T.rename_axis(['tipo', 'periodo', 'escenario'])
+part_d.to_csv(f'{R}/outputs/tablas/r_participacion_densidad.csv')
+part_y = pd.concat({(k_, t_): pd.DataFrame(EX[k_]['pq'][:, :, j_].T, index=etq, columns=['p5', 'p50', 'p95']) for k_ in G for j_, t_ in enumerate(TIPP)}, axis=1)
+part_y.to_csv(f'{R}/outputs/tablas/r_participacion_escenarios.csv')
+part_tr = pd.concat({k_: pd.DataFrame(EX[k_]['ptr'].reshape(len(etq), -1), index=etq,
+                                      columns=pd.MultiIndex.from_product([['RFG', 'RFC'], LTR])) for k_ in G}, axis=1)
+part_tr.to_csv(f'{R}/outputs/tablas/r_participacion_tramo.csv')
+fig, axs = plt.subplots(len(TIPP), len(PERP), figsize=(22, 9.3))
+for r_, t_ in enumerate(TIPP):
+    for i_, p_ in enumerate(PERP):
+        ax = axs[r_, i_]
+        x_all = np.concatenate([EX[k_]['part'][t_][:, i_] for k_ in G])
+        g_x = np.linspace(max(np.percentile(x_all, 0.5) - 2, 0), min(np.percentile(x_all, 99.5) + 2, 100), 400)
+        for k_ in G:
+            x_ = EX[k_]['part'][t_][:, i_]
+            if np.std(x_) > 1e-6:
+                ax.plot(g_x, stats.gaussian_kde(x_)(g_x), color=COLG[k_], lw=1.8, label=LBL[k_])
+            ax.axvline(np.median(x_), color=COLG[k_], ls=':', lw=1)
+        ax.set(title=f'{t_} · {p_}', yticks=[])
+        ax.xaxis.set_major_locator(plt.MaxNLocator(4))
+axs[0, 1].legend(fontsize=8)
+fig.supxlabel('participación AFP en el valor del stock (%)')
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_participacion_densidad.png')
+fig, axs = plt.subplots(1, 3, figsize=(17, 4), sharey=True)
+for ax, (j_, t_) in zip(axs, enumerate(TIPP)):
+    for k_ in G:
+        ax.plot(anios_dic, EX[k_]['pq'][1, :, j_], color=COLG[k_], lw=1.8, label=LBL[k_])
+        ax.fill_between(anios_dic, EX[k_]['pq'][0, :, j_], EX[k_]['pq'][2, :, j_], color=COLG[k_], alpha=0.10, lw=0)
+    ax.axhline(EX['calce']['part'][t_][:, 0].mean(), color=gr.TINTA2, ls=':', lw=1, label='t0')
+    ax.set(title=f'Participación FFGG en el stock {t_} (%; mediana y p5–p95)')
+axs[0].legend(fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_participacion_escenarios.png')
+fig, axs = plt.subplots(len(G), 1, figsize=(18, 2.6 * len(G)), sharex=True)
+for ax, k_ in zip(axs, G):
+    z_ = EX[k_]['ptr'].reshape(len(etq), -1).T
+    im = ax.imshow(z_, cmap='Blues', vmin=0, vmax=100, aspect='auto', interpolation='nearest')
+    ax.set_yticks(range(z_.shape[0]), [f'{t_} {l_}' for t_ in ['RFG', 'RFC'] for l_ in LTR], fontsize=7)
+    ax.axhline(len(LTR) - 0.5, color='white', lw=2)
+    ax.set_xticks(range(0, len(etq), 5), [anios_dic[i_] for i_ in range(0, len(etq), 5)], fontsize=7)
+    ax.grid(False)
+    ax.set_title(f'{LBL[k_]}: participación FFGG por tipo y tramo de plazo al vencimiento (%, mediana)', fontsize=9, loc='left')
+fig.colorbar(im, ax=axs, shrink=0.6, label='%')
+gr.guardar(fig, f'{R}/outputs/figuras/r_participacion_tramo.png')
+display(part_y.loc[sel].xs('p50', axis=1, level=2).round(1))
+part_tr.loc[['dic-27', 'dic-30', 'dic-40', 'dic-50', 'dic-75', 'dic-2100']].round(0)
+''')
+nb.md(r'''
+### 4.4 Flujos en US\$ por fase de la cobertura del benchmark
+
+Toda compra neta de renta extranjera (RVE + RFE) que viene de flujos (flujo neto prorrateado, cambio de fondo,
+reportafoleo y venta por garantía; no la valorización) es compra spot de US\$; se suma el posteo neto de garantía USD y
+se resta el MtM USD cobrado. Serie AFP: MF hasta la conversión y FFGG con costo después. La cobertura del benchmark
+tiene tres fases: transitorio 1 (abr–sep 2027: RFE 100%, RVE 4%), transitorio 2 (oct 2027–mar 2028: RVE 2%) y
+permanente desde abr 2028 (RVE sin cobertura; HY/EME según $q$ y letra D). La figura muestra los flujos mensuales de
+dic-26 a dic-29 con las fases sombreadas y la conversión en rojo; la tabla, la suma de cada fase por trayectoria.
+''')
+nb.co('''
+fase_t = pd.concat({(f_, ins_, k_): pd.Series(np.percentile(EX[k_]['fase'][f_][:, j_], [5, 50, 95]), index=['p5', 'p50', 'p95'])
+                    for f_ in FASES for j_, ins_ in enumerate(['NDF', 'spot USD']) for k_ in G}, axis=1).T.rename_axis(['fase', 'flujo', 'escenario'])
+fase_t.to_csv(f'{R}/outputs/tablas/r_usd_fases.csv')
+x_f = fechas[1:][vf]
+fig, axs = plt.subplots(1, 2, figsize=(16, 4))
+for ax, (j_, tt_) in zip(axs, enumerate(['Cobertura USD: variación mensual del nocional NDF (US$ Mill.)', 'Spot USD: RVE + RFE desde flujos y garantía (US$ Mill.)'])):
+    for k_ in G:
+        ax.plot(x_f, EX[k_]['usd_m'][j_, 1], color=COLG[k_], lw=1.4, label=LBL[k_])
+    ax.fill_between(x_f, EX['calce']['usd_m'][j_, 0], EX['calce']['usd_m'][j_, 2], color=COLG['calce'], alpha=0.12, lw=0)
+    for i_, (f_, rg_) in enumerate([(f_, rg_) for f_, rg_ in FASES.items() if rg_ is not None]):
+        ax.axvspan(pd.Timestamp(rg_[0]) - pd.offsets.MonthBegin(1), pd.Timestamp(rg_[1]), color=gr.AZULES[0], alpha=0.35 if i_ < 2 else 0.12, lw=0)
+        ax.annotate(f_.replace(' (', chr(10) + '('), (pd.Timestamp(rg_[0]), 1), xycoords=('data', 'axes fraction'), xytext=(2, -4), textcoords='offset points', va='top', fontsize=7, color=gr.TINTA2)
+    ax.axvline(fechas[m_conv], color=gr.ROJO, ls=':', lw=1.2)
+    ax.axhline(0, color=gr.TINTA2, lw=0.8)
+    ax.set(title=tt_)
+    gr.miles(ax)
+axs[0].legend(fontsize=7, loc='lower right')
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_usd_fases.png')
+fase_t.xs('p50', axis=1).unstack('escenario').round(0)
+''')
+nb.md(r'''
+## 5. Descomposición del cambio del valor de la RFL
+
+Desde noviembre de 2026, el cambio anual del valor de la RFL de la serie AFP (MF hasta la conversión, FFGG con costo
+después), en US\$ Mill. reales de $t_0$:
+$$\Delta V^{RFL}=F^{dem}-\text{Cup}-\text{Venc}+\text{CV}+\text{Rent},$$
+con $F^{dem}$ la parte del flujo demográfico asignada a la RFL, Cup y Venc los pagos de `pcje_cupon` y
+`pcje_vencimiento` (con amortizaciones parciales), CV la compra/venta neta (reinversión de caja, cambio de fondo,
+reportafoleo, garantía y el traspaso de la conversión) y Rent la rentabilidad real (residuo: tasas, reajuste UF,
+revalorización de diciembre, CFI y costos). Promedio entre trayectorias, de modo que las componentes suman el cambio
+total. La tabla da los totales por bloque de años y su peso en el movimiento bruto ($|x_c|/\sum_c|x_c|$).
+''')
+nb.co('''
+BLQ = {'dic-26 a 2030': (2026, 2030), '2031–2040': (2031, 2040), '2041–2060': (2041, 2060), '2061–2100': (2061, 2100)}
+desc_e = pd.concat({k_: pd.DataFrame(EX[k_]['desc'], index=anios_d, columns=CMP).assign(**{'cambio total': lambda df_: df_.sum(axis=1)}) for k_ in G}, axis=1)
+desc_e.to_csv(f'{R}/outputs/tablas/r_descomposicion_rfl_escenarios.csv')
+desc_b = pd.concat({k_: pd.DataFrame({b_: EX[k_]['desc'][[lo_ <= a_ <= hi_ for a_ in anios_d]].sum(0) for b_, (lo_, hi_) in BLQ.items()}, index=CMP).T for k_ in G}, axis=1)
+desc_p = pd.concat({k_: desc_b[k_].abs().div(desc_b[k_].abs().sum(axis=1), axis=0) * 100 for k_ in G}, axis=1)
+desc_b.to_csv(f'{R}/outputs/tablas/r_descomposicion_rfl_escenarios_bloques.csv')
+desc_p.to_csv(f'{R}/outputs/tablas/r_descomposicion_rfl_escenarios_pct.csv')
+COLD = dict(zip(CMP, [gr.SERIES[0], gr.SERIES[3], gr.SERIES[1], gr.SERIES[2], gr.SERIES[6]]))
+fig, axs = plt.subplots(2, 2, figsize=(17, 7.5), sharex=True, sharey=True)
+for ax, k_ in zip(axs.ravel(), G):
+    m_ = EX[k_]['desc']
+    bp, bn = np.zeros(len(anios_d)), np.zeros(len(anios_d))
+    for j_, c_ in enumerate(CMP):
+        ax.bar(anios_d, np.clip(m_[:, j_], 0, None), bottom=bp, color=COLD[c_], width=0.8, label=c_)
+        ax.bar(anios_d, np.clip(m_[:, j_], None, 0), bottom=bn, color=COLD[c_], width=0.8)
+        bp, bn = bp + np.clip(m_[:, j_], 0, None), bn + np.clip(m_[:, j_], None, 0)
+    ax.plot(anios_d, m_.sum(1), color=gr.TINTA, lw=1.3, label='cambio total')
+    ax.axhline(0, color=gr.TINTA2, lw=0.8)
+    ax.set(title=f'{LBL[k_]}: cambio anual del valor de la RFL (US$ Mill., promedio)')
+    gr.miles(ax)
+axs[0, 0].legend(ncol=3, fontsize=7)
+fig.tight_layout()
+gr.guardar(fig, f'{R}/outputs/figuras/r_descomposicion_rfl_escenarios.png')
+display(desc_b.round(0))
+desc_p.round(1)
+''')
+nb.md(r'''
+## 6. Lectura
+
+- La emisión acumula la diferencia de tendencia: en 2100 la de 6% es del orden de $(1{,}06/1{,}01)^{74}\approx 35$ veces
+  la de 1%. El stock de mercado la sigue con el rezago de los vencimientos. El calce da la emisión que necesitan las
+  AFP para mantener su participación; su crecimiento implícito está en `resumen_escenarios.json`.
+- La restricción de stock se mide por la participación máxima en una celda y por las compras que no caben. Lo que no
+  cabe queda en IIF, de modo que la densidad de IIF es el espejo de la de RFG y RFC.
+- La duración de E6 frente al piso y el déficit DV01 dicen cuánto del corredor depende del swap CLP. El LED de E6 es
+  el límite que se activa cuando ese swap crece.
+- El forward UF vende toda la RFL en UF; su nocional sigue a la tenencia de bonos UF y, por lo tanto, a la oferta.
+  Sin carry, su P&L es $-\pi$ sobre el nocional: es el costo de quitar el reajuste.
+- La conversión del 31-03-2027 es un traspaso único: depende del escenario de emisión solo a través de la emisión de
+  diciembre de 2026, que define el stock disponible para las compras de RFL de la conversión.
+- La participación en el stock agregada se mantiene con el calce, pero no la de cada tramo: los tramos largos se
+  saturan antes porque E6–E10 concentran la demanda de duración (heatmap).
+- En la descomposición de la RFL, cupones y vencimientos salen a caja y vuelven como compra neta (reinversión); la
+  diferencia entre escenarios está en cuánto de la demanda se puede comprar en bonos.
+- Las cifras de cada escenario están en `outputs/tablas/r_escenarios_emision.csv`, `r_densidad_flujos.csv`,
+  `r_led_total.csv`, `r_led_etiqueta.csv` y `resumen_escenarios.json`.
+''')
+nb.guardar(sys.argv[1] + '/jupyter/03_escenarios_emision.ipynb')

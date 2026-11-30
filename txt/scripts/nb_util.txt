@@ -1,0 +1,47 @@
+# Script propio (Claude): utilidades para armar notebooks con nbformat.
+import nbformat as nbf
+
+
+class NB:
+    def __init__(self):
+        self.nb = nbf.v4.new_notebook()
+        self.nb.metadata['kernelspec'] = {'name': 'python3', 'display_name': 'Python 3', 'language': 'python'}
+
+    def md(self, s):
+        self.nb.cells.append(nbf.v4.new_markdown_cell(s.strip('\n')))
+
+    def co(self, s):
+        self.nb.cells.append(nbf.v4.new_code_cell(s.strip('\n')))
+
+    def guardar(self, ruta):
+        nbf.write(self.nb, ruta)
+
+
+CABECERA = '''
+import sys, json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import display
+
+sys.path.insert(0, '../py')
+pd.set_option('display.float_format', '{:,.2f}'.format)
+pd.set_option('display.width', 170)
+pd.set_option('display.max_columns', 30)
+R = '..'
+import normativa as nm
+import datos as dt
+import copulas as cp_
+import portafolios as pf
+import motor as mo
+import graficos as gr
+gr.estilo()
+N = nm.leer(f'{R}/data/normativa/limites_parametros.xlsx')
+par = N['par']
+INSUMOS = pd.read_excel(f'{R}/data/insumos_usuario.xlsx', sheet_name=None)
+
+
+def usuario(nombre_):
+    """Hoja del Excel de datos del usuario (columnas exactas)."""
+    return INSUMOS[nombre_]
+'''
