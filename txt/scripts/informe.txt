@@ -1,0 +1,455 @@
+# Script propio (Claude): genera outputs/html/informe_final.html (autocontenido) desde outputs/tablas y outputs/figuras.
+# Librerias externas: pandas, numpy.
+import sys, json, base64, re
+import numpy as np
+import pandas as pd
+
+R = sys.argv[1]
+TB = f'{R}/outputs/tablas'
+FG = f'{R}/outputs/figuras'
+S = json.load(open(f'{TB}/resumen.json'))
+SE = json.load(open(f'{TB}/resumen_escenarios.json'))
+ES = SE['escenarios']
+esc = pd.read_csv(f'{TB}/r_escenarios_emision.csv', header=[0, 1], index_col=0)
+MES = ['emisión RFG + RFC (US$ Mill.)', 'participación FFGG máx. por celda (%)', 'RFL que no cupo (% del AUM)', 'duración E6 (años)', 'déficit DV01 físico E6–E10 (US$ Mill./pb)',
+       'no cubierto E6–E10, p95 (US$ Mill./pb)', 'DV01 swap CLP FFGG (US$ Mill./pb)', 'LED E6 (% del fondo)', 'E6 en el techo del LED (% tray.)',
+       'forward UF vendido (% del AUM)', 'P&L forward UF (pb del AUM)']
+esc_t = pd.concat({f_: esc.loc[f_, MES].unstack(1) for f_ in ['dic-50', 'dic-2100']}, axis=1)
+esc_r = pd.DataFrame(False, index=esc_t.index, columns=esc_t.columns)
+esc_r.loc['duración E6 (años)'] = esc_t.loc['duración E6 (años)'] < SE['piso_e6'] - 1e-6
+esc_r.loc['no cubierto E6–E10, p95 (US$ Mill./pb)'] = esc_t.loc['no cubierto E6–E10, p95 (US$ Mill./pb)'] > 0.05
+esc_r.loc['LED E6 (% del fondo)'] = esc_t.loc['LED E6 (% del fondo)'] >= 0.995 * 2.5
+anio_ = lambda v_: str(v_) if v_ else 'no ocurre antes de 2100'
+ESC = ['1%', '3%', '6%', 'calce']
+CV = 'conversión mar-27'
+dens_l = pd.read_csv(f'{TB}/r_densidad_flujos.csv', index_col=[0, 1, 2], dtype={'periodo': str})
+dens_t = dens_l.unstack('escenario')
+dens_t.columns = [f'{e_} {p_}' for p_, e_ in dens_t.columns]
+dens_t = dens_t[[f'{e_} {p_}' for e_ in ESC for p_ in ['p5', 'p50', 'p95']]].reindex(
+    pd.MultiIndex.from_product([dens_l.index.get_level_values(0).unique(), dens_l.index.get_level_values(1).unique()]))
+q50 = lambda t_, y_, g_: dens_t.loc[(t_, str(y_)), f'{g_} p50']
+dens_rf = dens_t.loc[['RFG', 'RFC']]
+pty = pd.read_csv(f'{TB}/r_participacion_escenarios.csv', header=[0, 1, 2], index_col=0)
+pty_t = pty.xs('p50', axis=1, level=2)
+pty_t.columns = [f'{g_} {t_}' for g_, t_ in pty_t.columns]
+ptr_t = pd.read_csv(f'{TB}/r_participacion_tramo.csv', header=[0, 1, 2], index_col=0)
+fas_t = pd.read_csv(f'{TB}/r_usd_fases.csv', index_col=[0, 1, 2])['p50'].unstack('escenario')[['1%', '3%', '6%', 'calce']]
+dsb_t = pd.read_csv(f'{TB}/r_descomposicion_rfl_escenarios_bloques.csv', header=[0, 1], index_col=0)
+dsp_t = pd.read_csv(f'{TB}/r_descomposicion_rfl_escenarios_pct.csv', header=[0, 1], index_col=0)
+dab_t = pd.read_csv(f'{TB}/r_descomposicion_rfl_bloques.csv', header=[0, 1], index_col=0)
+dabp_t = pd.concat({k_: dab_t[k_].abs().div(dab_t[k_].abs().sum(axis=1), axis=0) * 100 for k_ in dab_t.columns.get_level_values(0).unique()}, axis=1)
+dens_cob = dens_t.loc[['forward UF', 'NDF', 'spot USD']]
+dens_ot = dens_t.loc[['RVN', 'RVE', 'RFE', 'AA', 'IIF']]
+CC = SE['crecimiento_calce']
+
+
+def n(x, d=0):
+    s = f'{x:,.{d}f}'
+    return s.replace(',', '§').replace('.', ',').replace('§', '.')
+
+
+def img(nombre, pie):
+    b = base64.b64encode(open(f'{FG}/{nombre}', 'rb').read()).decode()
+    return f'<figure><img src="data:image/png;base64,{b}" alt="{pie}"><figcaption>{pie}</figcaption></figure>'
+
+
+def tabla(df, d=0, pie='', rojo=None):
+    fmt = df.copy()
+    for c in fmt.columns:
+        if pd.api.types.is_numeric_dtype(fmt[c]):
+            fmt[c] = fmt[c].map(lambda v_: '–' if pd.isna(v_) else n(v_, d))
+    if rojo is not None:
+        fmt = fmt.where(~rojo, fmt.map(lambda v_: f'<span style="color:#d03b3b;font-weight:600">{v_}</span>'))
+    html = fmt.to_html(classes='t', border=0, escape=False)
+    return f'<div class="tw">{html}</div>' + (f'<p class="pie">{pie}</p>' if pie else '')
+
+
+reb = pd.read_csv(f'{TB}/r_rebalanceo.csv', index_col=0)
+aum = pd.read_csv(f'{TB}/r_aum_diciembres.csv', index_col=0)
+conv = pd.read_csv(f'{TB}/r_conversion.csv', header=[0, 1], index_col=0)
+rut = pd.read_csv(f'{TB}/r_rutas_montos.csv', index_col=0)
+tim = pd.read_csv(f'{TB}/r_timing.csv', index_col=[0, 1])
+der = pd.read_csv(f'{TB}/r_derivados.csv', index_col=0)
+der_reg = pd.read_csv(f'{TB}/r_derivados_regimen.csv', index_col=0)
+dur = pd.read_csv(f'{TB}/r_duracion.csv', index_col=0)
+des = pd.read_csv(f'{TB}/r_que_desaparece.csv', index_col=0)
+cal = pd.read_csv(f'{TB}/r_calibracion.csv', index_col=0)
+esc0 = pd.read_csv(f'{TB}/r_escalera_t0.csv', index_col=0)
+ar1 = pd.read_csv(f'{TB}/r_emisiones_ar1.csv', index_col=[0, 1])
+emi = pd.read_csv(f'{TB}/r_emisiones.csv', index_col=0)
+stk = pd.read_csv(f'{TB}/r_stock.csv', index_col=0)
+fcomp = pd.read_csv(f'{TB}/r_flujos_componentes.csv', header=[0, 1], index_col=0)
+par = pd.read_excel(f'{R}/data/normativa/limites_parametros.xlsx', sheet_name='parametros')
+cost = pd.read_excel(f'{R}/data/normativa/limites_parametros.xlsx', sheet_name='costos_transaccion')
+SEL = ['dic-27', 'dic-28', 'dic-30', 'dic-35', 'dic-40', 'dic-50', 'dic-60', 'dic-70', 'dic-80', 'dic-90', 'dic-2100']
+led_tot = pd.read_csv(f'{TB}/r_led_total.csv', header=[0, 1], index_col=0).loc[SEL]
+led_tot = pd.DataFrame({g_: led_tot[(g_, 'EME/V (%)')] for g_ in ESC})
+led_l = pd.read_csv(f'{TB}/r_led_etiqueta.csv', header=[0, 1, 2], index_col=0).loc[SEL]
+led_e6 = pd.concat({g_: led_l[g_]['E6'][['DV01 CLP', 'EME/V (%)']] for g_ in ESC}, axis=1)
+led_e6.columns = [f'{g_} {c_}' for g_, c_ in led_e6.columns]
+led_e6r = pd.DataFrame(False, index=led_e6.index, columns=led_e6.columns)
+for g_ in ESC:
+    led_e6r[f'{g_} EME/V (%)'] = led_e6[f'{g_} EME/V (%)'] >= 0.995 * 2.5
+rb_ = S['rebalanceo']
+cv = S['conv']
+vende = sorted(cv.items(), key=lambda kv: kv[1])[:3]
+compra = sorted(cv.items(), key=lambda kv: -kv[1])[:3]
+
+libro0 = pd.read_csv(f'{TB}/r_libro_derivados_t0.csv', index_col=0)
+te_reg = pd.read_csv(f'{TB}/r_te_regimen.csv', index_col=0)
+te_lab = pd.read_csv(f'{TB}/r_te_ffgg.csv', index_col=0)
+dvc = pd.read_csv(f'{TB}/r_corredor_dv01.csv', header=[0, 1], index_col=0)
+led = pd.read_csv(f'{TB}/r_led.csv', header=[0, 1], index_col=0)
+led_t = led.loc[SEL].set_axis([f'{a_.split()[0]} {b_}' for a_, b_ in led.columns], axis=1)
+led_r = led_t >= 0.995 * np.array([3.0] * 5 + [2.5] * 5 + [3.0, 3.0, 2.5, 2.0, 2.0])
+dvc_t = pd.concat({e_: dvc.loc[SEL, e_][['DV01 piso', 'DV01 bonos', 'DV01 swap CLP', 'déficit físico', 'no cubierto', 'no cubierto p95']] for e_ in ['E6', 'E7']}, axis=1)
+dvc_r = pd.DataFrame(np.array([[c_[1].startswith('no cubierto')] for c_ in dvc_t.columns]).T.repeat(len(dvc_t), 0), index=dvc_t.index, columns=dvc_t.columns) & (dvc_t > 0.05)
+conv_t = pd.DataFrame({'Cartera MF': conv[('MF', 'p50')], 'Cartera FFGG': conv[('FFGG', 'p50')],
+                       'Traspaso p5': conv[('traspaso', 'p5')], 'Traspaso p50': conv[('traspaso', 'p50')], 'Traspaso p95': conv[('traspaso', 'p95')]})
+reb_t = reb[['turnover anual (% AUM)', 'costo rebalanceo (pb/año)', 'costo cambio de fondo (pb/año)', 'costo NDF (pb/año)', 'costo swaps (pb/año)',
+             'costo forward UF (pb/año)', 'costo total (pb/año)', 'desvío medio del objetivo (pp)']]
+tim_t = tim.xs(12, level='h')[['hist: Δ (pp)', 'hist: timing neto (pp)', 'sim: Δ p50 (pp)', 'sim: timing neto p50 (pp)']]
+der_t = der.loc[SEL, ['DV01 USD FFGG (p50)', 'DV01 CLP FFGG (p50)', 'DV01 USD MF (p50)', 'DV01 CLP MF (p50)', 'uso LED máximo por etiqueta (%)',
+                      'cobertura NDF FFGG (US$ Mill.)', 'cobertura NDF MF (US$ Mill.)', 'forward UF FFGG (US$ Mill.)', 'forward UF MF (US$ Mill.)',
+                      'forward UF FFGG (% del AUM)', 'forward UF MF (% del AUM)', 'P&L forward UF FFGG (anual, p50)']]
+GAR_C = ['posteo (US$ Mill./año, p50)', 'devolución a caja (US$ Mill./año, p50)', 'vencimiento cobrado (US$ Mill./año, p50)',
+         'compra spot neta de US$ (US$ Mill./año, p50)', 'venta por garantía (US$ Mill./año, p50)', 'venta por garantía (US$ Mill./año, p95)',
+         'venta por garantía, peor año (US$ Mill., p95)', 'de la venta: primer balde (%)', 'garantía posteada máx., p95 (US$ Mill.)',
+         'MtM positivo no utilizable máx., p95 (US$ Mill.)']
+der_reg_t = der_reg.drop(columns=GAR_C)
+gar_t = der_reg[GAR_C]
+dur_t = pd.concat([dur.loc[SEL, ['E6', 'E7', 'E8', 'E9', 'E10']],
+                   pd.DataFrame([list(S['corredor_min'].values())], index=['piso del corredor'], columns=['E6', 'E7', 'E8', 'E9', 'E10'])])
+stk_t = stk.loc[SEL, ['RFL que no cupo, FFGG con costo (US$ Mill./año, p50)', 'RFL que no cupo, FFGG con costo (% del AUM)',
+                      'RFL que no cupo, MF con costo (US$ Mill./año, p50)', 'déficit de duración E6 (años, p50)', 'déficit de duración E6 (años, p95)',
+                      'participación FFGG máx. por celda (%)']]
+fcomp_t = fcomp.loc[[2028, 2030, 2035, 2040, 2050]]
+dg = S['derivados']
+te = S['te']
+FC, MC = 'FFGG con costo', 'MF con costo'
+e15 = np.mean([S['dur_lab_dic40'][f'E{i}'] for i in range(1, 6)])
+sat = S['anio_saturacion']
+
+
+def signo(x, menos, mas):
+    return menos if x < 0 else mas
+
+
+def lado(x):
+    return 'paga' if x < 0 else 'recibe'
+
+
+def gestion(obj, libro):
+    if obj * libro < 0:
+        return 'el libro vigente se cierra completo en el primer diciembre'
+    return 'se cierra el exceso del libro vigente' if abs(obj) < abs(libro) else 'el libro vigente se amplía con swaps nuevos'
+
+
+EX = lambda g_, c_, f_='dic-50': ES[g_][f'{c_}|{f_}']
+lista = lambda c_, d_=1, f_='dic-50': ', '.join(f"{g_}: {n(EX(g_, c_, f_), d_)}" for g_ in ESC)
+anios = lambda k_: '; '.join(f"{g_}: {anio_(ES[g_][k_])}" for g_ in ESC)
+dvc6 = (f"El déficit físico de E6 frente a ese piso aparece en {S['anio_def_dv01']['E6']} y llega a {n(S['dvc_e6']['dic-50']['déficit físico'], 1)} "
+        f"US$ Mill./pb en dic-50 (piso: {n(S['dvc_e6']['dic-50']['DV01 piso'], 1)}); el swap CLP lo cubre y queda sin cubrir "
+        f"{n(S['dvc_e6']['dic-50']['no cubierto'], 1)} (p95: {n(S['dvc_e6']['dic-50']['no cubierto p95'], 1)})." if S['dvc_e6']['dic-50']['déficit físico'] > 0.05 else
+        f"El déficit físico de DV01 de E6 es esporádico: su mediana es positiva desde {S['anio_def_dv01']['E6']} y su máximo es de "
+        f"{n(dvc['E6']['déficit físico'].max(), 1)} US$ Mill./pb ({dvc['E6']['déficit físico'].idxmax()}); el swap CLP lo cubre." if S['anio_def_dv01']['E6'] else
+        f"Con el calce los bonos de E6 cubren el piso del corredor en DV01 en la mediana de todos los diciembres (dic-50: piso "
+        f"{n(S['dvc_e6']['dic-50']['DV01 piso'], 1)}, bonos {n(S['dvc_e6']['dic-50']['DV01 bonos'], 1)} US$ Mill./pb).")
+
+cuerpo = f'''
+<header>
+<p class="kicker">Sistema de pensiones · Ley 21.735</p>
+<h1>La oferta de bonos en la transición de los multifondos a los Fondos Generacionales</h1>
+<p class="sub">Informe de resultados del modelo estocástico. Foto al 30-11-2026, conversión al 31-03-2027 y reporte en
+cada diciembre hasta 2100. {S['n']} trayectorias. Montos en US$ Mill. reales de noviembre de 2026; DV01 en US$ Mill./pb.
+Parte I: escenarios de emisión (1%, 3%, 6% y calce). Parte II: multifondos frente a FFGG con la emisión de calce.</p>
+</header>
+
+<section class="resumen">
+<h2>Resumen</h2>
+<p><b>Parte I. La oferta de bonos.</b></p>
+<ul>
+<li><b>Cuánto debería emitirse.</b> Para que las AFP mantengan su participación del t0 en el stock
+({n(SE['theta'][0] * 100, 1)}% en RFG y {n(SE['theta'][1] * 100, 1)}% en RFC), la emisión debería pasar de
+US$ {n(SE['emision_calce']['dic-27'], 0)} Mill. en 2027 a {n(SE['emision_calce']['dic-50'], 0)} en 2050 y
+{n(SE['emision_calce']['dic-75'], 0)} en 2075 (con 3%: {n(SE['emision_base']['dic-27'], 0)}, {n(SE['emision_base']['dic-50'], 0)} y
+{n(SE['emision_base']['dic-75'], 0)}). Es un crecimiento real de {n(CC['2027–2050'] * 100, 1)}% anual en 2027–2050,
+{n(CC['2050–2075'] * 100, 1)}% en 2050–2075 y {n(CC['2075–2100'] * 100, 1)}% en 2075–2100.</li>
+<li><b>Saturación del stock</b> (participación FFGG &gt; 95% en alguna celda rol × nodo): {anios('anio_saturacion')}.
+RFL que no cabe en dic-50 (% del AUM): {lista('RFL que no cupo (% del AUM)')}; queda en IIF.</li>
+<li><b>Duración y riesgo de tasa.</b> E6 bajo el piso del corredor (mediana): {anios('anio_bajo_piso_e6')}. Déficit DV01
+físico E6–E10 en dic-50 (US$ Mill./pb): {lista('déficit DV01 físico E6–E10 (US$ Mill./pb)', 0)}. Swap CLP de los FFGG:
+{lista('DV01 swap CLP FFGG (US$ Mill./pb)', 0)}.</li>
+<li><b>LED.</b> EME/V de E6 en dic-50 (% del fondo, techo 2,5%): {lista('LED E6 (% del fondo)', 2)}. E6 en el techo en
+más de la mitad de las trayectorias: {anios('anio_techo_e6')}.</li>
+<li><b>Conversión (31-03-2027).</b> Traspaso FFGG − MF con el calce (mediana, US$ Mill.):
+{', '.join(f"{t_} {n(q50(t_, CV, 'calce'))}" for t_ in ['RFG', 'RFC', 'RVN', 'RVE', 'RFE', 'AA', 'IIF'])}; forward UF
+{n(q50('forward UF', CV, 'calce'))} y NDF {n(q50('NDF', CV, 'calce'))}. Casi no depende del escenario (RFG con 1%:
+{n(q50('RFG', CV, '1%'))}).</li>
+<li><b>Flujos.</b> Compra neta de RFC en 2050 (mediana, US$ Mill.): {', '.join(f"{g_}: {n(q50('RFC', 2050, g_))}" for g_ in ESC)};
+de IIF: {', '.join(f"{g_}: {n(q50('IIF', 2050, g_))}" for g_ in ESC)}.</li>
+<li><b>Coberturas.</b> El forward UF vende toda la RFL en UF: en dic-50 equivale a
+{lista('forward UF vendido (% del AUM)')}% del AUM, con un resultado de {lista('P&L forward UF (pb del AUM)', 0)} pb del AUM
+(sin carry). Variación del nocional NDF en 2050 (mediana): {', '.join(f"{g_}: {n(q50('NDF', 2050, g_))}" for g_ in ESC)}.</li>
+</ul>
+<p><b>Parte II. Multifondos frente a FFGG con la emisión de calce.</b></p>
+<ul>
+<li><b>Conversión.</b> Al 31-03-2027 el sistema administra US$ {n(S['aum_mar27'])} Mill. (p5–p95:
+{n(S['aum_mar27_p5'])}–{n(S['aum_mar27_p95'])}). La conversión obliga a vender {vende[0][0]} ({n(vende[0][1])}),
+{vende[1][0]} ({n(vende[1][1])}) y {vende[2][0]} ({n(vende[2][1])}), y a comprar {compra[0][0]} (+{n(compra[0][1])}),
+{compra[1][0]} (+{n(compra[1][1])}) y {compra[2][0]} (+{n(compra[2][1])}). El traspaso bruto es de
+US$ {n(S['conv_bruto'])} Mill. y, con costo, cuesta US$ {n(S['costo_conv'])} Mill. ({n(S['costo_conv_pb'], 1)} pb del AUM).</li>
+<li><b>Patrimonio.</b> En dic-50 el AUM es de US$ {n(S['aum_dic50'][FC])} Mill. con FFGG y de US$ {n(S['aum_dic50'][MC])} Mill. en el
+contrafactual multifondos, ambos con costo ({n(abs(S['fg_vs_mf_dic50']), 1)}% {signo(S['fg_vs_mf_dic50'], 'menos', 'más')} con FFGG).
+El flujo neto del sistema se vuelve negativo en {S['anio_nf_negativo']}.</li>
+<li><b>Reportafoleo.</b> Los FFGG rotan {n(rb_[FC]['turnover anual (% AUM)'], 1)}% del AUM al año (MF:
+{n(rb_[MC]['turnover anual (% AUM)'], 1)}%), con un costo total de {n(rb_[FC]['costo total (pb/año)'], 1)} pb al año
+({n(rb_[FC]['costo forward UF (pb/año)'], 1)} de renovar los forwards UF) y un desvío medio de
+{n(rb_[FC]['desvío medio del objetivo (pp)'], 1)} pp. Los multifondos quedan a {n(rb_[MC]['desvío medio del objetivo (pp)'], 1)} pp de la
+cartera FFGG de sus afiliados, por el Cuadro A.</li>
+<li><b>Stock y duración.</b> {'La participación FFGG en alguna celda supera el 95% desde ' + str(sat) + '.' if sat else 'La participación FFGG no satura ninguna celda.'}
+En dic-50 no caben US$ {n(S['fuera_fg']['dic-50'])} Mill. de compras RFL ({n(S['fuera_fg_pct']['dic-50'], 1)}% del AUM). E6 logra
+{n(S['dur_e6_dic27'], 2)} años en dic-27 frente a un piso de {n(S['piso_e6'], 1)}. {dvc6}</li>
+<li><b>Coberturas.</b> El forward UF de los FFGG es de US$ {n(S['fwd']['dic-27']['forward UF FFGG (US$ Mill.)'])} Mill. en dic-27
+({n(S['fwd']['dic-27']['forward UF FFGG (% del AUM)'], 1)}% del AUM) y {n(S['fwd']['dic-50']['forward UF FFGG (US$ Mill.)'])} en dic-50
+({n(S['fwd']['dic-50']['forward UF FFGG (% del AUM)'], 1)}%; MF: {n(S['fwd']['dic-50']['forward UF MF (% del AUM)'], 1)}%). Sin carry, su
+resultado es de {n(S['fwd_pb'][FC], 0)} pb al año del AUM en los FFGG y {n(S['fwd_pb'][MC], 0)} en los MF. Los FFGG requieren
+US$ {n(abs(S['cob_dif_dic28']))} Mill. {signo(S['cob_dif_dic28'], 'menos', 'más')} de cobertura NDF que los multifondos en dic-28.</li>
+<li><b>Swaps y LED.</b> En dic-27 los FFGG con costo tienen un DV01 USD de {n(S['dv01_usd_fg_dic27'], 1)} y CLP de
+{n(S['dv01_clp_fg_dic27'], 1)} US$ Mill./pb. E6 está en {n(S['led_fg']['dic-50']['E6'], 2)}% del fondo en dic-50 frente a un
+techo de 2,5%; en los MF, el E usa {n(S['led_mf']['dic-50']['E'], 2)}% de un techo de 2%.</li>
+<li><b>Tracking error.</b> El TE ex post a 36 meses de los FFGG con costo promedia {n(te[FC]['TE total (%, p50)'], 2)}%
+mensual, frente a un máximo de {n(S['te_max'] * 100, 2)}%, y lo supera en {n(te[FC]['TE > máximo (% de etiquetas-mes)'], 1)}% de las
+etiquetas-mes; sin forwards UF sería {n(te[FC]['TE sin forwards UF (%, p50)'], 2)}%. Se concentra en E6 ({n(S['te_lab']['E6'], 2)}%), por el
+calendario de transición de etapa.</li>
+<li><b>Lo marginal.</b> El cambio de fondo de los MF (anexo A) explica el {n(S['var_sw'])}% de la varianza del flujo MF hacia
+renta variable y desaparece con los FFGG. La garantía de los swaps USD (anexo B) obliga a vender
+US$ {n(dg[FC]['venta por garantía (US$ Mill./año, p50)'])} Mill. al año en los FFGG.</li>
+</ul>
+</section>
+
+<section>
+<h2>1. Modelo</h2>
+<p>Dos regímenes, ambos con costo de transacción, comparten la demografía, los mercados y las emisiones de cada
+trayectoria. Ambos reportafolean en diciembre:</p>
+<ul>
+<li><b>Multifondos con costo.</b> Hasta diciembre de 2027 apuntan a su composición de cartera; desde entonces, en el
+contrafactual, a la cartera FFGG de sus propios afiliados, $w^{{bm}}_f=\\sum_bB_{{b,f}}w^\\star(q_b)/A_f$, con los
+límites del Cuadro A, resolviendo $\\min_w \\tfrac{{\\gamma}}{{2}}\\lVert w-w^{{bm}}_f\\rVert^2+\\sum_kc_k|w_k-\\tilde w_k|$.</li>
+<li><b>FFGG con costo.</b> $\\min_w \\tfrac{{\\gamma}}{{2}}\\lVert w-w^\\star(q)\\rVert^2+\\sum_kc_k|w_k-\\tilde w_k|$
+dentro de las bandas del Anexo 1 y los topes 1.A y 1.E. Hay una zona sin transar de $\\pm c_k/\\gamma$.</li>
+</ul>
+<p>Los componentes del modelo son:</p>
+<ul>
+<li><b>Ciclo mensual.</b> La cópula genera retornos, tasas y cambio de fondo. El flujo neto (cotizaciones, retiro
+programado, primas de renta vitalicia, herencias, cambio de fondo y la caja de cupones, vencimientos y derivados) se
+prorratea sobre la cartera antes de los retornos.</li>
+<li><b>Demografía.</b> Por cohorte de nacimiento y sexo: mortalidad CMF 2020 con mejoramiento y un shock agregado;
+pensión a la edad legal; ingresos binomial negativa indexados a nacimientos y migración; cotizaciones con el
+calendario de la Ley 21.735; CRP; pagos de retiro programado y primas de renta vitalicia.</li>
+<li><b>Mercados.</b> Una cópula t con marginales empíricas (ν = {n(S['nu_retornos'])}) para los retornos, las curvas
+RFG UF, RFG pesos, RFC UF, swap CLP y swap USD en los nodos 2, 5, 8 y 10 años, el dólar y la UF.</li>
+<li><b>Escalera de bonos.</b> La RFG y la RFC se agrupan por curva y año de vencimiento con su tabla de desarrollo.
+Cada mes, $P_t=P_{{t-1}}[(1+y)^{{1/12}}-D\\delta+\\tfrac12C\\delta^2]-f_t$. Cada diciembre la escalera baja un peldaño,
+entran las emisiones y se revaloriza exacto.</li>
+<li><b>Emisiones.</b> El monto histórico por tipo (RFG, RFC) y tramo es el aumento del stock total del tramo en el año.
+En los escenarios de crecimiento, $E_Y=E_0(1+g)^te^{{d_t}}$ con $d_t=b\\,d_{{t-1}}+\\varepsilon_t$ ($b$ medio de
+{n(S['ar1_b']['RFG'], 2)} en RFG y {n(S['ar1_b']['RFC'], 2)} en RFC) y $g$ = 1%, 3% o 6%. En el de calce,
+$E_c=\\max(\\text{{Dem}}_c/\\theta_c-\\text{{stock vivo}}_c,0)$, con la demanda igual al objetivo RFG y RFC de los FFGG con costo.
+Dentro de cada tipo y tramo, el monto se reparte a prorrata de los bonos emitidos en un año sorteado de
+{S['anios_muestra_emision'][0]}–{S['anios_muestra_emision'][1]}.</li>
+<li><b>CFI.</b> La posición CFI (RFC, duración {n(S['cfi_D'], 1)}; US$ {n(S['cfi_t0'], 0)} Mill. al t0) queda fuera de la
+escalera: no se transa y rinde $-D\\,\\Delta y$ de su curva con reajuste UF.</li>
+<li><b>RFL en el reportafoleo.</b> Los FFGG resuelven un programa lineal sobre la escalera con el stock como tope, el
+corredor de duración en E6–E10 y el costo por peldaño. Los multifondos compran a prorrata del stock libre. Lo que no
+cabe queda en IIF.</li>
+<li><b>Coberturas y derivados.</b>
+<ul>
+<li><b>NDF:</b> nominal igual a la cobertura objetivo en US$, renovado cada mes, sin carry.</li>
+<li><b>Forwards UF/CLP:</b> venden toda la RFL en UF (escalera UF y CFI). El nocional en UF se fija en cada
+reportafoleo y se renueva cada mes sin carry: $\\text{{P\\&L}}_t=-X(\\text{{UF}}_t-\\text{{UF}}_{{t-1}})$. Costo de
+{n(float(par.set_index('parametro').loc['costo_fwd_uf_pb', 'valor']), 0)} pb mensual del nocional; no cuentan en el LED ni postean garantía.</li>
+<li><b>Swaps:</b> en cada diciembre el objetivo es el DV01 del benchmark menos el DV01 físico, por moneda, sujeto al
+LED (EME/V ≤ 3% en E1–E5, A y B; 2,5% en E6–E10 y C; 2% en D y E), con el USD primero. Solo los swaps USD postean
+garantía (anexo B).</li>
+</ul></li>
+<li><b>Cambio de fondo.</b> $\\text{{pcje}}_t$ se muestrea condicional en $(r^A_{{t-1}},r^E_{{t-1}})$ con una cópula t
+(ν = {n(S['nu_pcje'])}); detalle en el anexo A.</li>
+</ul>
+</section>
+
+<section>
+<h2>Parte I. Escenarios de emisión</h2>
+<p>Mismas trayectorias de retornos, tasas, demografía y cambio de fondo; solo cambia la emisión. FFGG con costo;
+medianas. En rojo, E6 bajo el piso del corredor, déficit no cubierto por swap y E6 en el techo del LED.</p>
+
+<h3>2. Oferta, stock, duración y LED</h3>
+{img('r_escenarios_emision.png', 'Escenarios de emisión: oferta, stock, participación, RFL que no cabe, duración de E6, déficit DV01, swap CLP y LED de E6 (mediana).')}
+{tabla(esc_t, 2, 'Escenarios de emisión en dic-50 y dic-2100 (medianas; no cubierto en p95).', esc_r)}
+<p><b>LED fondo por fondo.</b> EME = 40 × (|DV01 CLP| + |DV01 USD|). El total de los FFGG usa poco de su techo; E6 lo
+toca porque el límite se mide por fondo y E6 concentra el swap CLP.</p>
+{tabla(led_e6, 2, 'E6: DV01 del swap CLP (US$ Mill./pb) y EME/V (%) por escenario, medianas; en rojo, en el techo de 2,5%.', led_e6r)}
+{tabla(led_tot, 2, 'Total FFGG: EME/V (%) por escenario, medianas.')}
+
+<h3>3. Participación de las AFP en el stock</h3>
+<p>Valor de la tenencia (sin CFI) sobre el valor de mercado de la escalera. En el t0, MF; después, FFGG con costo.</p>
+{img('r_participacion_densidad.png', 'Densidad de la participación en el stock RFG, RFC y total por escenario (%).')}
+{img('r_participacion_escenarios.png', 'Participación FFGG en el stock por escenario: mediana y p5–p95 (%).')}
+{tabla(pty_t.loc[SEL], 0, 'Participación FFGG en el valor del stock (%, mediana).')}
+{img('r_participacion_tramo.png', 'Heatmap: participación FFGG por tipo y tramo de plazo al vencimiento y año, por escenario (%, mediana).')}
+{tabla(ptr_t.loc[['dic-27', 'dic-30', 'dic-40', 'dic-50', 'dic-75', 'dic-2100']].T.unstack(0).swaplevel(0, 1, axis=1).sort_index(axis=1, level=0, sort_remaining=False), 0, 'Participación FFGG por escenario, tipo y tramo (%, mediana).')}
+
+<h3>4. Densidades de los flujos</h3>
+<p>Primera columna: traspaso de la conversión del 31-03-2027 (cartera FFGG menos cartera MF del mismo día; en
+coberturas, nocional FFGG menos MF). Resto: compra neta anual de los FFGG con costo por trayectoria (flujo neto
+prorrateado, reportafoleo y venta por garantía), en 2027 (desde abril), 2030, 2035, 2040, 2050 y 2075. La línea
+punteada es la mediana.</p>
+{img('r_densidad_flujos.png', 'Renta fija local: compra neta anual de RFG y RFC por escenario (US$ Mill. reales de t0).')}
+{tabla(dens_rf, 0, 'RFG y RFC: percentiles 5, 50 y 95 por escenario (US$ Mill.).')}
+{img('r_densidad_coberturas.png', 'Coberturas: variación anual del nocional de forwards UF y de NDF, y compra spot neta de US$ de los swaps USD (US$ Mill.).')}
+{tabla(dens_cob, 0, 'Coberturas: percentiles 5, 50 y 95 por escenario (US$ Mill.).')}
+{img('r_densidad_otros.png', 'Otros activos: compra spot neta anual de RVN, RVE, RFE, AA e IIF por escenario (US$ Mill.).')}
+{tabla(dens_ot, 0, 'Otros activos: percentiles 5, 50 y 95 por escenario (US$ Mill.).')}
+
+<h3>5. Flujos en US$ por fase de la cobertura del benchmark</h3>
+<p>Toda compra neta de RVE y RFE que viene de flujos (no de valorización) es compra spot de US$; se suma la garantía USD.
+Fases: transitorio 1 (abr–sep 2027: RFE 100%, RVE 4%), transitorio 2 (oct 2027–mar 2028: RVE 2%) y permanente desde
+abr 2028. Serie AFP: MF hasta la conversión, FFGG con costo después.</p>
+{img('r_usd_fases.png', 'Variación mensual del nocional NDF y compra spot neta de US$, dic-26 a dic-29, por escenario; fases sombreadas y conversión en rojo.')}
+{tabla(fas_t, 0, 'Flujo en US$ por fase (US$ Mill., mediana).')}
+
+<h3>6. Descomposición del cambio del valor de la RFL</h3>
+<p>Desde nov-2026, serie AFP: ΔV = flujo neto − cupón − vencimiento + compra/venta neta + rentabilidad (residuo real).
+Compra/venta neta incluye la reinversión de caja, el cambio de fondo, el reportafoleo, la garantía y la conversión.
+Promedios entre trayectorias.</p>
+{img('r_descomposicion_rfl_escenarios.png', 'Cambio anual del valor de la RFL por componente y escenario (US$ Mill., promedio).')}
+{tabla(dsb_t, 0, 'Totales por bloque de años (US$ Mill.).')}
+{tabla(dsp_t, 1, 'Peso de cada componente en el movimiento bruto del bloque (%).')}
+</section>
+
+<section>
+<h2>Parte II. Multifondos frente a FFGG con la emisión de calce</h2>
+<p>La emisión calza la demanda de los FFGG y es la misma para los dos regímenes (ambos con costo): la diferencia entre MF y FFGG no
+viene de la escasez de bonos.</p>
+
+<h3>7. Puente a marzo de 2027 y conversión</h3>
+<p>Entre diciembre y marzo, el flujo neto del sistema es de US$ {n(S['nf_puente'])} Mill., y los cambios de fondo
+mueven US$ {n(S['sw_puente'])} Mill. brutos.</p>
+{img('r_conversion.png', 'Traspaso de la conversión por categoría (FFGG − MF), mediana y p5–p95.')}
+{tabla(conv_t, 0, 'US$ Mill. al 31-03-2027.')}
+
+<h3>8. AUM en cada diciembre</h3>
+{img('r_aum.png', 'AUM total por régimen (mediana y p5–p95) y AUM por FFGG con costo.')}
+{tabla(aum.loc[SEL], 1, 'Medianas en US$ Mill. reales; diferencias en %.')}
+
+<h3>9. Reportafoleo</h3>
+{img('r_rebalanceo.png', 'Turnover anual, desvío del objetivo y costo total de transar en el año.')}
+{tabla(reb_t, 2, 'Medianas desde abril de 2027.')}
+<p>Costos de transacción supuestos (pb del monto transado):
+{', '.join(f"{r.categoria} {n(r.costo_pb)}" for r in cost.itertuples())}. $\\gamma$ = {n(par.set_index('parametro').loc['gamma_rebalanceo', 'valor'], 2)}.</p>
+
+<h3>10. Flujos por categoría y descomposición de la RFL</h3>
+{img('r_flujos_anuales.png', 'Compras netas anuales por grupo de activos y régimen.')}
+{tabla(fcomp_t, 0, 'Compras netas de renta fija local por componente (US$ Mill./año, mediana).')}
+{img('r_descomposicion_rfl.png', 'Cambio anual del valor de la RFL por componente: AFP (MF hasta mar-27, FFGG con costo) y MF contrafactual (US$ Mill., promedio).')}
+{tabla(dab_t, 0, 'Descomposición por bloque de años (US$ Mill.).')}
+{tabla(dabp_t, 1, 'Peso de cada componente en el movimiento bruto del bloque (%).')}
+
+<h3>11. Escalera de bonos, emisión de calce y stock</h3>
+{img('r_escalera_t0.png', 'Escalera al t0 por rol y años al vencimiento: stock y tenencia AFP; emisión anual real histórica.')}
+{tabla(esc0, 1, 'Stock y tenencia AFP al t0 por rol de curva (US$ Mill.), duración (años) y participación (%).')}
+{tabla(ar1, 3, 'AR(1) del log del monto real emitido por año, por tipo de activo y tramo (emisión = aumento del stock del tramo).')}
+{img('r_duracion.png', 'Duración RFL lograda por los FFGG frente al piso del corredor, duración de los multifondos y del stock, y emisión de calce.')}
+{tabla(dur_t, 2, 'Duración RFL de los FFGG con costo (años; mediana).')}
+{img('r_participacion.png', 'Participación en el stock por rol y nodo DV01 en dic-30.')}
+{tabla(stk_t, 1, 'Restricción de stock: compras RFL que no caben (quedan en IIF), déficit de duración de E6 y participación máxima.')}
+{img('r_corredor_dv01.png', 'Corredor en DV01: DV01 de la RFL de E6 frente al piso y déficit físico y no cubierto de E6–E10.')}
+{tabla(dvc_t, 2, 'Corredor en DV01 de E6 y E7 (US$ Mill. reales de t0 por pb; mediana salvo p95). Déficit físico = max(piso − bonos, 0); no cubierto = max(piso − bonos − swap CLP, 0), en rojo si es positivo.', dvc_r)}
+{tabla(emi.loc[SEL], 0, 'Emisión anual de calce (US$ Mill. reales de t0).')}
+
+<h3>12. Coberturas y derivados</h3>
+{tabla(libro0, 1, 'Libro de swaps y NDF al t0 por nodo DV01 (US$ Mill.) y DV01 objetivo del primer enganche (mediana).')}
+{img('r_derivados.png', 'DV01 de swaps, nocional NDF y forward UF vendido en diciembre, y P&L anual de los forwards UF (pb del AUM).')}
+{tabla(der_reg_t, 0, 'Por régimen, desde abril de 2027. DV01 en US$ Mill./pb; montos en US$ Mill. reales; P&L en pb del AUM.')}
+{tabla(der_t, 1, 'Swaps y coberturas en cada diciembre (medianas).')}
+{img('r_usd_fases_mf.png', 'MF vs FFGG: variación mensual del nocional NDF y compra spot neta de US$ (RVE + RFE desde flujos y garantía), dic-26 a dic-29, con las fases de la cobertura.')}
+{img('r_led.png', 'LED: EME/V en % del fondo tras el enganche de diciembre (mediana), FFGG y MF, con sus techos.')}
+{tabla(led_t, 2, 'LED: EME/V en % del fondo (mediana); en rojo, en el techo. Techos: 3% E1–E5, A y B; 2,5% E6–E10 y C; 2% D y E.', led_r)}
+
+<h3>13. Tracking error</h3>
+<p>$TE_m=\\sigma(d_t)$ sobre los 36 meses previos, con $d_t=(r_t-r^{{cr}}_t)/(1+\\pi_t)$. La referencia no tiene swaps
+ni forwards. El máximo es {n(S['te_max'] * 100, 2)}% mensual ({n(S['te_max_tr'] * 100, 1)}% en el período transitorio).</p>
+{img('r_te.png', 'TE ex post de los FFGG con costo por etiqueta y descomposición por régimen.')}
+{tabla(te_reg, 2, 'TE mensual (%) y porcentaje de etiquetas-mes sobre el máximo.')}
+{tabla(te_lab, 2, 'FFGG con costo, por etiqueta (% mensual).')}
+{tabla(pd.read_csv(f'{TB}/r_te_componentes.csv', index_col=0), 2, 'Desviación mensual de la diferencia de retorno real por tipo de mes (%).')}
+</section>
+
+<section>
+<h2>Anexo A. Cambio de fondo (multifondos)</h2>
+{img('r_rutas.png', 'Flujo neto por activo de cada ruta.')}
+{tabla(rut, 1, 'Montos por ruta.')}
+{tabla(tim_t, 2, 'Diferencia de retorno acumulado a 12 meses entre destino y origen, ponderada por monto, y timing neto.')}
+{tabla(des, 2, 'Compra neta mensual de renta variable (US$ Mill.) y su correlación con el retorno de A del mes anterior.')}
+</section>
+
+<section>
+<h2>Anexo B. Garantías de los swaps USD</h2>
+<p>Si el MtM USD cae, el aumento de garantía se financia vendiendo según la regla: RFL con duración &lt; 5 en E6–E10 y
+D–E, RVE en E1–E5 y A–C, y luego el otro balde. Si sube, lo devuelto va a caja. El MtM USD positivo no es utilizable.</p>
+{img('r_garantias.png', 'Garantía posteada en diciembre y venta de activos para postear.')}
+{tabla(gar_t, 0, 'Por régimen, desde abril de 2027 (US$ Mill.).')}
+</section>
+
+<section>
+<h2>Anexo C. Calibración y parámetros</h2>
+{tabla(cal.rename(columns={'0': 'valor'}), 3)}
+{tabla(par[['parametro', 'valor', 'unidad', 'fuente']].set_index('parametro').astype({'valor': str}), 0)}
+</section>
+
+<section>
+<h2>Alcances</h2>
+<ul>
+<li>La escalera agrupa los bonos por curva y año de vencimiento; dentro de un peldaño todos los bonos comparten tasa.
+La diferencia entre el DV01 de un nodo y la interpolación del nivel se reconoce en la revalorización de diciembre.</li>
+<li>El reportafoleo es anual: cada cinco años la etapa que recibe una ventana de nacimiento mantiene la cartera de la
+etapa anterior entre marzo y diciembre.</li>
+<li>El calce mantiene la participación agregada por tipo, no por nodo; la emisión se reparte por tramo con la
+composición reciente.</li>
+<li>Los NDF y los forwards UF no incluyen el carry. En los forwards UF eso equivale a restar la inflación sobre el
+nocional cada mes, un sesgo negativo de primer orden en el AUM de largo plazo.</li>
+<li>El LED considera solo los swaps (CLP y USD), no los NDF ni los forwards UF.</li>
+<li>Los retornos son iid en el tiempo: el timing neto simulado es cero por construcción y sirve de control.</li>
+<li>Los resultados dependen de $\\gamma$, de los costos de transacción, del plazo de los swaps y de la regla de
+garantía. Están en la hoja de parámetros.</li>
+</ul>
+</section>
+'''
+
+css = '''
+:root{--ink:#1d2433;--ink2:#5b6272;--line:#e3e6ec;--acc:#1f4e79;--bg:#fbfbfa}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Georgia,"Times New Roman",serif}
+main{max-width:980px;margin:0 auto;padding:48px 28px 80px}
+header{border-bottom:2px solid var(--ink);padding-bottom:20px;margin-bottom:28px}
+.kicker{font:600 12px/1 system-ui,sans-serif;letter-spacing:.12em;text-transform:uppercase;color:var(--acc);margin:0 0 12px}
+h1{font-size:30px;line-height:1.2;margin:0 0 12px}h2{font-size:21px;margin:36px 0 12px;border-bottom:1px solid var(--line);padding-bottom:6px}h3{font-size:17px;margin:28px 0 10px}
+.sub{color:var(--ink2);margin:0}.resumen{background:#fff;border:1px solid var(--line);border-left:4px solid var(--acc);padding:6px 22px 10px}
+li{margin:8px 0}figure{margin:20px 0}img{width:100%;border:1px solid var(--line);background:#fff}
+figcaption,.pie{font:13px/1.4 system-ui,sans-serif;color:var(--ink2);margin-top:6px}
+.tw{overflow-x:auto;margin:14px 0}table.t{border-collapse:collapse;font:13px/1.35 system-ui,sans-serif;width:100%;background:#fff}
+table.t th,table.t td{padding:5px 9px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+table.t th:first-child,table.t td:first-child{text-align:left}table.t thead th{border-bottom:2px solid var(--ink);font-weight:600}
+main,section,.resumen,li,p{overflow-wrap:anywhere;word-break:break-word;min-width:0}
+.resumen{overflow:hidden}.resumen ul{padding-left:20px;margin:10px 0}
+mjx-container{max-width:100%}mjx-container[display="true"]{display:block;overflow-x:auto;overflow-y:hidden}
+@media (max-width:640px){body{font-size:15px}main{padding:22px 14px 56px}h1{font-size:22px}h2{font-size:18px}
+.resumen{padding:4px 12px 8px}.resumen ul{padding-left:16px}table.t{font-size:12px}}
+'''
+cuerpo = re.sub(r'\$(.+?)\$', r'\\(\1\\)', cuerpo.replace('US$', 'US&#36;'))
+html = f'''<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Oferta de bonos y transición MF → FFGG: informe de resultados</title><style>{css}</style>
+<script>window.MathJax={{tex:{{inlineMath:[['\\\\(','\\\\)']]}}}};</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script></head>
+<body><main>{cuerpo}</main></body></html>'''
+open(f'{R}/outputs/html/informe_final.html', 'w').write(html)
+print('ok', len(html))

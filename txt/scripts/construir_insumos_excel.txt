@@ -1,0 +1,74 @@
+# Script propio (Claude): arma data/insumos_usuario.xlsx, el unico archivo de datos que leen los notebooks.
+# Toma las tablas del usuario (data/usuario/*.csv y la poblacion por afiliado en parquet o csv) y los datos
+# externos (data/externos), y escribe una hoja por tabla con las columnas exactas. La poblacion se agrega con
+# agregar_poblacion (exacta para el modelo) porque 12,8 millones de filas no caben en una hoja de Excel.
+# Uso: python scripts/construir_insumos_excel.py <proyecto> [ruta_poblacion]
+# Librerias externas: pandas, numpy, pyarrow, openpyxl.
+import sys
+import numpy as np
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.styles import Font, PatternFill, Alignment
+
+R = sys.argv[1]
+RUTA_POB = sys.argv[2] if len(sys.argv) > 2 else f'{R}/data/usuario/poblacion.parquet'
+U = f'{R}/data/usuario'
+CLAVE = ['anio_nacimiento', 'mes_nacimiento', 'edad', 'sexo', 'estado', 'tipo_pension', 'fondo']
+
+
+def agregar_poblacion(pob):
+    """Poblacion por afiliado -> celdas (anio_nacimiento, mes_nacimiento, edad, sexo, estado, tipo_pension, fondo).
+    personas: ids cuya primera fila cae en la celda (cuenta cada id una vez); aum: suma de todas las filas;
+    sueldo: suma del sueldo en la primera fila de cada id."""
+    return (pob.assign(primera=lambda df_: ~df_['id'].duplicated(),
+                       tipo_pension=lambda df_: df_['tipo_pension'].astype(object).fillna('ninguna'),
+                       sueldo_1=lambda df_: df_['sueldo'].where(df_['primera'], 0.0))
+            .groupby(CLAVE, observed=True, dropna=False)
+            .agg(personas=('primera', 'sum'), aum=('aum', 'sum'), sueldo=('sueldo_1', 'sum'))
+            .reset_index())
+
+
+pob = pd.read_parquet(RUTA_POB) if RUTA_POB.endswith('.parquet') else pd.read_csv(RUTA_POB)
+hojas = {nombre: pd.read_csv(f'{U}/{nombre}.csv') for nombre in
+         ['indices', 'curvas', 'aum_bucket', 'activos', 'stock', 'stock_tramo', 'desarrollo', 'swap', 'ndf', 'pensiones', 'flujos', 'fx', 'cambio_fondo']}
+hojas['poblacion'] = agregar_poblacion(pob)
+hojas['mortalidad'] = pd.read_csv(f'{R}/data/externos/mortalidad_2020.csv')
+hojas['wpp'] = pd.read_csv(f'{R}/data/externos/wpp2024_chile.csv')
+for k, v in hojas.items():
+    if 'fecha' in v:
+        hojas[k] = v.assign(fecha=lambda df_: pd.to_datetime(df_['fecha']))
+hojas['desarrollo'] = hojas['desarrollo'].assign(fecha_flujo=lambda df_: pd.to_datetime(df_['fecha_flujo']))
+
+leeme = pd.DataFrame({'hoja': list(hojas), 'contenido': [
+    'Indices de mercado: RVN e IIF en CLP (valor_pesos); RVE, RFE y AA en US$ (valor); RFE con su duracion (duracion del benchmark). Los indices RFL por tramo son referencia: la RFL se valoriza por escalera',
+    'Curvas: fecha, id_curva, plazo (anios), tasa (% anual compuesta). Las de rol rfg_uf, rfg_clp, rfc_uf, swap_clp y swap_usd (curvas_mapa) se simulan en 2, 5, 8 y 10 anios',
+    'AUM por FFGG (bucket 1-10 = E1-E10), US$ Mill., para validar la foto',
+    'Cartera por multifondo, aum en US$ Mill.: RFG y RFC por nemotecnico con duracion e id_curva; el nemotecnico nemo_cfi (CFI) va en RFC con su duracion e id_curva y queda fuera de la escalera; las demas clases agregadas (nemotecnico = categoria)',
+    'Stock en circulacion por nemotecnico (fecha, nemotecnico, stock): nominal vigente (UF en bonos UF, pesos en bonos en pesos) a cada diciembre y al t0. La fecha t0 forma la escalera inicial; el aumento por nemotecnico en cada anio define los bonos emitidos ese anio (composicion del motor de emisiones)',
+    'Stock total por tipo de activo y tramo de los indices (fecha, tipo_activo, tramo, stock en US$ Mill.) a cada diciembre: su aumento en el anio, en UF, es el monto emitido por tipo y tramo',
+    'Desarrollo de tabla desde la emision: nemotecnico, fecha_flujo, pcje_cupon y pcje_vencimiento (% del nominal original)',
+    'Swaps: fecha, moneda, nominales (millones de la moneda), dv01 por unidad de nominal y pb (> 0 recibe fija), tc (US$ por unidad de la moneda), mtm (US$ Mill.), sentido (= -1). P&L (US$ Mill.) = sentido x dv01 x nominales x dy(pb) x tc. USD cuadra RFE y postea garantia; CLP cuadra RFL y no postea',
+    'NDF: fecha, moneda, nominales (US$ Mill.), dv01, tc (= 1), mtm (US$ Mill.), sentido (-1 venta US$ = cobertura; +1 compra). P&L = sentido x r_tc x nominales x tc',
+    'Pagos mensuales del sistema: retiro programado y primas de renta vitalicia (US$ Mill.)',
+    'Flujo neto mensual sin retorno (incluye cambios de fondo) y patrimonio por multifondo (US$ Mill.)',
+    'Tipo de cambio de fin de mes, CLP por unidad (UF y USD)',
+    'pcje: % del AUM de origen que cambia de fondo (> 0: D,E -> A,B,C; < 0: al reves)',
+    'Poblacion agregada por celda: personas (ids unicos), aum (suma, CLP), sueldo (suma de cotizantes, CLP). Generada con agregar_poblacion desde la foto por afiliado',
+    'Tablas de mortalidad CMF 2020 (qx base y factores de mejoramiento aa)',
+    'Proyeccion de poblacion de Chile WPP 2024 (nacimientos, migracion neta)']})
+ruta = f'{R}/data/insumos_usuario.xlsx'
+with pd.ExcelWriter(ruta, engine='openpyxl', datetime_format='yyyy-mm-dd', date_format='yyyy-mm-dd') as xw:
+    leeme.to_excel(xw, sheet_name='leeme', index=False)
+    for k, v in hojas.items():
+        v.to_excel(xw, sheet_name=k, index=False)
+wb = load_workbook(ruta)
+for ws in wb.worksheets:
+    for c in ws[1]:
+        c.font = Font(name='Arial', bold=True, color='FFFFFF')
+        c.fill = PatternFill('solid', start_color='1F3864')
+        c.alignment = Alignment(horizontal='center')
+    for col in ws.columns:
+        ws.column_dimensions[col[0].column_letter].width = 16 if ws.title != 'leeme' else (22 if col[0].column_letter == 'A' else 120)
+    ws.freeze_panes = 'A2'
+wb.save(ruta)
+print(ruta, {k: len(v) for k, v in hojas.items()})

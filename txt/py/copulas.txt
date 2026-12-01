@@ -1,0 +1,98 @@
+"""Copula t con marginales empiricas: ajuste por tau de Kendall y verosimilitud perfilada en nu,
+simulacion incondicional y condicional.
+
+Modulo propio (Claude). Librerias externas: numpy, scipy.
+"""
+import numpy as np
+from scipy import stats
+from scipy.special import gammaln
+
+
+def pseudo_obs(X):
+    """Pseudo-observaciones u_ij = rango_ij / (n + 1)."""
+    X = np.asarray(X, float)
+    return stats.rankdata(X, axis=0) / (X.shape[0] + 1)
+
+
+def corr_kendall(X):
+    """Matriz de correlacion R_ij = sin(pi/2 tau_ij), proyectada a definida positiva."""
+    X = np.asarray(X, float)
+    d = X.shape[1]
+    R = np.eye(d)
+    for i in range(d):
+        for j in range(i + 1, d):
+            R[i, j] = R[j, i] = np.sin(np.pi / 2 * stats.kendalltau(X[:, i], X[:, j]).statistic)
+    w, V = np.linalg.eigh(R)
+    R = V @ np.diag(np.clip(w, 1e-6, None)) @ V.T
+    s = np.sqrt(np.diag(R))
+    return R / np.outer(s, s)
+
+
+def loglik_t(U, R, nu):
+    """Log-verosimilitud de la copula t en las pseudo-observaciones U."""
+    Z = stats.t.ppf(U, nu)
+    d = R.shape[0]
+    Ri = np.linalg.inv(R)
+    q = np.einsum('ni,ij,nj->n', Z, Ri, Z)
+    ld = (gammaln((nu + d) / 2) - gammaln(nu / 2) - d / 2 * np.log(nu * np.pi) - 0.5 * np.linalg.slogdet(R)[1]
+          - (nu + d) / 2 * np.log1p(q / nu))
+    return float((ld - stats.t.logpdf(Z, nu).sum(1)).sum())
+
+
+def ajustar_t(X, nus=np.arange(2, 51)):
+    """Ajusta la copula t: R por tau de Kendall y nu por maxima verosimilitud en una grilla.
+    Devuelve dict con R, nu, la grilla de log-verosimilitud y las muestras ordenadas (marginales)."""
+    X = np.asarray(X, float)
+    U = pseudo_obs(X)
+    R = corr_kendall(X)
+    ll = np.array([loglik_t(U, R, v) for v in nus])
+    return dict(R=R, nu=float(nus[ll.argmax()]), ll=ll, nus=nus, marg=np.sort(X, axis=0))
+
+
+def cuantil(marg, u):
+    """Inversa de la marginal empirica (interpolacion lineal entre estadisticos de orden)."""
+    n = marg.shape[0]
+    pp = np.arange(1, n + 1) / (n + 1)
+    return np.stack([np.interp(u[..., j], pp, marg[:, j]) for j in range(marg.shape[1])], -1)
+
+
+def fda(marg, x):
+    """Marginal empirica acotada a (1/(n+1), n/(n+1)) evaluada en x."""
+    n = marg.shape[0]
+    pp = np.arange(1, n + 1) / (n + 1)
+    return np.stack([np.interp(x[..., j], marg[:, j], pp) for j in range(marg.shape[1])], -1)
+
+
+def simular_t(cop, n, rng):
+    """n vectores de la copula t, devueltos en la escala de las marginales."""
+    d = cop['R'].shape[0]
+    g = rng.standard_normal((n, d)) @ np.linalg.cholesky(cop['R']).T
+    z = g * np.sqrt(cop['nu'] / rng.chisquare(cop['nu'], (n, 1)))
+    return cuantil(cop['marg'], stats.t.cdf(z, cop['nu']))
+
+
+def condicional_t(cop, idx_c, x_c, rng):
+    """Simula las dimensiones no condicionantes dado x_c (n, p2) en la escala original de idx_c.
+    x1 | x2 ~ t_{nu+p2}(S12 S22^-1 z2, (nu + z2' S22^-1 z2)/(nu + p2) (S11 - S12 S22^-1 S21))."""
+    R, nu = cop['R'], cop['nu']
+    d = R.shape[0]
+    idx_l = [i for i in range(d) if i not in idx_c]
+    z2 = stats.t.ppf(fda(cop['marg'][:, idx_c], np.atleast_2d(x_c)), nu)
+    S11, S12, S22 = R[np.ix_(idx_l, idx_l)], R[np.ix_(idx_l, idx_c)], R[np.ix_(idx_c, idx_c)]
+    B = S12 @ np.linalg.inv(S22)
+    mu = z2 @ B.T
+    q = np.einsum('ni,ij,nj->n', z2, np.linalg.inv(S22), z2)
+    p2 = len(idx_c)
+    L = np.linalg.cholesky(S11 - B @ S12.T)
+    g = rng.standard_normal((z2.shape[0], len(idx_l))) @ L.T
+    w = np.sqrt((nu + q) / rng.chisquare(nu + p2, z2.shape[0]))[:, None]
+    z1 = mu + g * w
+    return cuantil(cop['marg'][:, idx_l], stats.t.cdf(z1, nu))
+
+
+def dependencia_colas(cop, i, j, q=0.05, n=200_000, rng=None):
+    """Probabilidad empirica (simulada) de cola conjunta inferior P(U_i<q, U_j<q)/q."""
+    d = cop['R'].shape[0]
+    g = rng.standard_normal((n, d)) @ np.linalg.cholesky(cop['R']).T
+    u = stats.t.cdf(g * np.sqrt(cop['nu'] / rng.chisquare(cop['nu'], (n, 1))), cop['nu'])
+    return float(np.mean((u[:, i] < q) & (u[:, j] < q)) / q)
