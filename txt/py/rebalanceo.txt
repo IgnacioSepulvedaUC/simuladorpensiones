@@ -1,0 +1,112 @@
+"""Rebalanceo de carteras: FFGG al centro, FFGG con costo de transaccion dentro de bandas y multifondos hacia el
+benchmark FFGG de sus propios afiliados con los limites del Cuadro A.
+
+Modulo propio (Claude). Librerias externas: numpy.
+
+Problema comun (por fondo y trayectoria), con t el objetivo, w_tilde la cartera despues de la deriva, c_k el costo
+proporcional de transar la categoria k y gamma la aversion a desviarse del objetivo:
+
+    min_w  (gamma/2) ||w - t||^2 + sum_k c_k |w_k - w_tilde_k|
+    s.a.   lo <= w <= hi,  1'w = 1,  G w <= g.
+
+Coordenada a coordenada, con multiplicadores nu (suma) y lambda (grupos), la solucion es un umbral suave alrededor
+de w_tilde: si a_k = t_k - (nu + (G'lambda)_k)/gamma, entonces w_k = clip(S(a_k), lo_k, hi_k) con
+S(a) = a - z si a > w_tilde + z, a + z si a < w_tilde - z y w_tilde en otro caso, z = c/gamma. La zona sin transar
+es |a_k - w_tilde_k| <= c_k/gamma. nu se obtiene por biseccion (sum w es monotona en nu) y cada lambda_r por
+biseccion coordinada sobre su grupo.
+"""
+import numpy as np
+
+from normativa import CATEGORIAS, CRECIMIENTO, RV, RVE, RFE, FONDOS, Q_MAX
+
+K = len(CATEGORIAS)
+IX = {c: i for i, c in enumerate(CATEGORIAS)}
+
+
+def costos(tabla):
+    """Costo proporcional por categoria (fraccion del monto transado) desde la hoja costos_transaccion (pb)."""
+    return tabla.set_index('categoria').loc[CATEGORIAS, 'costo_pb'].to_numpy() / 1e4
+
+
+def _umbral(a, wt, z, lo, hi):
+    return np.minimum(np.maximum(np.where(a > wt + z, a - z, np.where(a < wt - z, a + z, wt)), lo), hi)
+
+
+def _con_suma(t, wt, z, lo, hi, gamma, sh, it=34):
+    """w con la suma igual a 1 dado el corrimiento sh = G'lambda (por biseccion en nu)."""
+    nu_lo = (gamma * (t - hi - z) - sh).min(-1, keepdims=True) - 1e-12
+    nu_hi = (gamma * (t - lo + z) - sh).max(-1, keepdims=True) + 1e-12
+    for _ in range(it):
+        nu = (nu_lo + nu_hi) / 2
+        s = _umbral(t - (nu + sh) / gamma, wt, z, lo, hi).sum(-1, keepdims=True)
+        nu_lo = np.where(s > 1, nu, nu_lo)
+        nu_hi = np.where(s > 1, nu_hi, nu)
+    return _umbral(t - ((nu_lo + nu_hi) / 2 + sh) / gamma, wt, z, lo, hi)
+
+
+def resolver(t, wt, c, gamma, lo, hi, G=None, g=None, barridos=2, it_l=20, tol=1e-7):
+    """Solucion del problema comun, vectorizada sobre los ejes previos al ultimo (categorias).
+    t, wt, lo, hi: (..., K); c: (K,); G: (R, K); g: (..., R)."""
+    z = np.broadcast_to(c / gamma, t.shape)
+    lo, hi = np.broadcast_to(lo, t.shape), np.broadcast_to(hi, t.shape)
+    if G is None:
+        return _con_suma(t, wt, z, lo, hi, gamma, 0.0)
+    R = G.shape[0]
+    lam = np.zeros(t.shape[:-1] + (R,))
+    w = _con_suma(t, wt, z, lo, hi, gamma, 0.0)
+    lmax = gamma * (4 + 2 * z.max())
+    for _ in range(1 if R == 1 else barridos):
+        for r in range(R):
+            act = ((w @ G[r] - g[..., r]) > tol) | (lam[..., r] > 0)
+            if not act.any():
+                continue
+            ix = np.nonzero(act)
+            ts, wts, zs, los, his, ls, gs = t[ix], wt[ix], z[ix], lo[ix], hi[ix], lam[ix], g[ix][:, r]
+            otros = ls @ G - ls[:, [r]] * G[r]
+            l_lo, l_hi = np.zeros(len(ts)), np.full(len(ts), lmax)
+            ok0 = _con_suma(ts, wts, zs, los, his, gamma, otros) @ G[r] <= gs + tol
+            for _ in range(it_l):
+                lm = (l_lo + l_hi) / 2
+                v = _con_suma(ts, wts, zs, los, his, gamma, otros + lm[:, None] * G[r]) @ G[r] - gs
+                l_lo = np.where(v > 0, lm, l_lo)
+                l_hi = np.where(v > 0, l_hi, lm)
+            ls[:, r] = np.where(ok0, 0.0, l_hi)
+            lam[ix] = ls
+            w[ix] = _con_suma(ts, wts, zs, los, his, gamma, ls @ G)
+    return w
+
+
+def limites_ffgg(bandas_q, topes_q):
+    """Bandas por q (162, K) y fila de grupo del tope 1.A; el tope 1.E se lleva al maximo de AA."""
+    lo = bandas_q.pivot(index='q', columns='categoria', values='min')[CATEGORIAS].to_numpy()
+    hi = bandas_q.pivot(index='q', columns='categoria', values='max')[CATEGORIAS].to_numpy().copy()
+    tq = topes_q.set_index('q').reindex(range(Q_MAX + 1))
+    hi[:, IX['AA']] = np.minimum(hi[:, IX['AA']], tq['tope_aa'].to_numpy())
+    G = np.isin(CATEGORIAS, CRECIMIENTO).astype(float)[None]
+    return lo, hi, G, tq['tope_crec'].to_numpy()[:, None]
+
+
+def limites_mf(lim):
+    """Cuadro A: cajas (5, K) para estatales (RFG) y alternativos (AA); grupos RV <= max, -RV <= -min y
+    extranjero (RVE + RFE) <= max."""
+    L = lim.pivot_table(index='limite', columns='fondo', values='valor')[FONDOS]
+    lo, hi = np.zeros((5, K)), np.ones((5, K))
+    hi[:, IX['RFG']] = L.loc['estatales_max'].to_numpy()
+    hi[:, IX['AA']] = L.loc['alternativos_max'].to_numpy()
+    rv = np.isin(CATEGORIAS, RV).astype(float)
+    ex = np.isin(CATEGORIAS, RVE + RFE).astype(float)
+    G = np.stack([rv, -rv, ex])
+    g = np.stack([L.loc['rv_max'].to_numpy(), -L.loc['rv_min'].fillna(0).to_numpy(), L.loc['extranjero_max'].to_numpy()], 1)
+    return lo, hi, G, g
+
+
+def benchmark_mf(B, W_coh):
+    """Benchmark de cada multifondo: cartera FFGG de sus propios afiliados, w^bm_f = sum_b B_{b,f} w*(q_b) / A_f.
+    B: (n, C, 2, 5) saldos por cohorte, sexo y fondo; W_coh: (C, K) w*(q_b)."""
+    A = B.sum((1, 2))
+    return np.einsum('ncsf,ck->nfk', B, W_coh) / np.maximum(A, 1e-12)[..., None]
+
+
+def costo(A, w_nuevo, w_viejo, c):
+    """Costo de transaccion en CLP: A sum_k c_k |w_nuevo - w_viejo|."""
+    return A * (np.abs(w_nuevo - w_viejo) * c).sum(-1)

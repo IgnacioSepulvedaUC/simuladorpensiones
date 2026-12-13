@@ -1,0 +1,134 @@
+"""Parametros normativos de los FFGG (RI Res. Ex. 1.195, Res. Ex. 1.483) y de los MF (RI, Cuadro A),
+leidos de data/normativa/limites_parametros.xlsx. Todas las proporciones vienen como fraccion (0,135 = 13,5%).
+
+Modulo propio (Claude). Librerias externas: numpy, pandas, cvxpy (solver Clarabel).
+"""
+import numpy as np
+import pandas as pd
+import cvxpy as cp
+
+CATEGORIAS = ['RVN', 'RFG', 'RFC', 'RVEDEV', 'RVEEME', 'RFEIG', 'RFEHY', 'RFEEME', 'AA', 'IIF']
+CRECIMIENTO = ['RVN', 'RVEDEV', 'RVEEME', 'RFEHY', 'RFEEME', 'AA']
+RFL = ['RFG', 'RFC']
+RFE = ['RFEIG', 'RFEHY', 'RFEEME']
+RVE = ['RVEDEV', 'RVEEME']
+RV = ['RVN', 'RVEDEV', 'RVEEME']
+EXTRANJERO = RVE + RFE
+ETAPAS = [f'E{i}' for i in range(1, 11)]
+FONDOS = list('ABCDE')
+Q_MAX = 161
+
+
+def leer(ruta):
+    """Todas las hojas del Excel de limites y parametros en un diccionario; 'par' = parametro -> valor."""
+    N = pd.read_excel(ruta, sheet_name=None)
+    N['par'] = N['parametros'].set_index('parametro')['valor']
+    return N
+
+
+def etapa_de_q(q):
+    """Etapa (1-10) asociada al trimestre de trayectoria q (escalar o arreglo)."""
+    q = np.asarray(q)
+    return np.where(q <= 0, 1, np.where(q >= Q_MAX, 10, 2 + (q - 1) // 20))
+
+
+def q_inicio_etapa(e):
+    return 0 if e == 1 else (Q_MAX if e == 10 else 20 * (e - 2) + 1)
+
+
+def bandas_q(bandas):
+    """Bandas del Anexo 1 interpoladas linealmente entre los inicios de etapa (q = 0..161)."""
+    anclas = (bandas.assign(q=lambda df_: df_['etapa'].map(q_inicio_etapa))
+              .pivot_table(index='q', columns='categoria', values=['min', 'max']))
+    qs = pd.Index(range(Q_MAX + 1), name='q')
+    return (anclas.reindex(anclas.index.union(qs)).interpolate(method='index').reindex(qs)
+            .stack(future_stack=True).reset_index()
+            .assign(mid=lambda df_: (df_['min'] + df_['max']) / 2,
+                    etapa=lambda df_: etapa_de_q(df_['q'])))
+
+
+def topes_q(topes):
+    """Topes 1.A (crecimiento) y 1.E (alternativos) por trimestre: lineales dentro de cada etapa."""
+    filas = []
+    for r in topes.itertuples():
+        for q in range(r.q_ini, r.q_fin + 1):
+            s = 0.0 if r.q_fin == r.q_ini else (q - r.q_ini) / (r.q_fin - r.q_ini)
+            filas.append({'q': q, 'tope_crec': r.crec_ini + s * (r.crec_fin - r.crec_ini),
+                          'tope_aa': r.aa_ini + s * (r.aa_fin - r.aa_ini)})
+    return pd.DataFrame(filas)
+
+
+def pesos_estrategicos(bq, tq):
+    """w*(q): proyeccion euclidiana del punto medio normalizado sobre {bandas, suma 1, crecimiento <= 1.A,
+    AA <= 1.E}. Un QP por trimestre. Devuelve DataFrame (162, K)."""
+    icrec = [CATEGORIAS.index(c) for c in CRECIMIENTO]
+    filas = []
+    for q, g in bq.groupby('q'):
+        g = g.set_index('categoria').loc[CATEGORIAS]
+        top = tq.set_index('q').loc[q]
+        m = g['mid'].to_numpy()
+        w = cp.Variable(len(CATEGORIAS))
+        restr = [w >= g['min'].to_numpy(), w <= g['max'].to_numpy(), cp.sum(w) == 1,
+                 cp.sum(w[icrec]) <= top['tope_crec'], w[CATEGORIAS.index('AA')] <= top['tope_aa']]
+        cp.Problem(cp.Minimize(cp.sum_squares(w - m / m.sum())), restr).solve(solver=cp.CLARABEL)
+        filas.append(pd.Series(w.value, index=CATEGORIAS, name=q))
+    return pd.DataFrame(filas).rename_axis('q').clip(lower=0)
+
+
+def cobertura_benchmark_matriz(cb, fechas):
+    """(len(fechas), 162, K): proporcion cubierta del indice de referencia por mes, q y categoria. La fila de cada
+    fin de mes rige para el mes siguiente, asi que la regla se evalua en el primer dia de ese mes."""
+    f = (pd.DatetimeIndex(fechas) + pd.Timedelta(days=1)).to_numpy()
+    out = np.zeros((len(f), Q_MAX + 1, len(CATEGORIAS)))
+    qs = np.arange(Q_MAX + 1)
+    for r in cb.itertuples():
+        mf = (f >= np.datetime64(r.desde)) & (f <= np.datetime64(r.hasta))
+        mq = (qs >= r.q_desde) & (qs <= r.q_hasta)
+        out[np.ix_(mf, mq, [CATEGORIAS.index(r.categoria)])] = r.cobertura
+    return out
+
+
+def cobertura_minima_matriz(cm, fechas):
+    """(len(fechas), 162): cobertura minima de la deuda en moneda extranjera (letra D) por mes y q.
+    El tramo transitorio (de menor 'hasta') prevalece sobre el permanente. La fila de cada fin de mes rige para el mes
+    siguiente, asi que la regla se evalua en el primer dia de ese mes."""
+    f = (pd.DatetimeIndex(fechas) + pd.Timedelta(days=1)).to_numpy()
+    out = np.zeros((len(f), Q_MAX + 1))
+    e = etapa_de_q(np.arange(Q_MAX + 1))
+    for r in cm.sort_values('hasta', ascending=False).itertuples():
+        mf = (f >= np.datetime64(r.desde)) & (f <= np.datetime64(r.hasta))
+        me = (e >= r.etapa_desde) & (e <= r.etapa_hasta)
+        out[np.ix_(mf, me)] = r.cobertura_min
+    return out
+
+
+def corredor_q(corr):
+    """(162, 2): corredor de duracion RFL [min, max] por q; NaN en E1-E5."""
+    e = etapa_de_q(np.arange(Q_MAX + 1))
+    c = corr.set_index('etapa')
+    return np.array([[c['dur_min'].get(x, np.nan), c['dur_max'].get(x, np.nan)] for x in e])
+
+
+def tasas_cotizacion(cot, fechas):
+    """(len(fechas), 3): tasas vigentes de CCI, CRP y Seguro Social (fraccion de la remuneracion)."""
+    v = cot.assign(desde=lambda df_: pd.to_datetime(df_['desde'])).set_index('desde')[['cci', 'crp', 'seguro_social']]
+    return v.reindex(v.index.union(pd.DatetimeIndex(fechas))).ffill().fillna(0.0).loc[pd.DatetimeIndex(fechas)].to_numpy()
+
+
+def led_mf(lim):
+    """(5,): limite LED (fraccion del fondo) de los multifondos A-E (RI II.2.5 d.1)."""
+    return lim.query('limite == "LED"').set_index('fondo').loc[FONDOS, 'valor'].astype(float).to_numpy()
+
+
+def led_q(otros):
+    """(162,): limite LED (fraccion del fondo) por q."""
+    e = etapa_de_q(np.arange(Q_MAX + 1))
+    led = otros.query('limite == "LED"')
+    return np.array([float(led.query('etapa_desde <= @x <= etapa_hasta')['valor'].iloc[0]) for x in e])
+
+
+def q_cohorte(b, m_conv):
+    """Trimestre de trayectoria del fondo de la cohorte b, m_conv meses despues de la conversion (31-03-2027).
+    Ventanas quinquenales de nacimiento con inicio b0 = 1987 + 5k; q = 1 + floor(m/3) - 4 (b0 - 1987)."""
+    b0 = 1987 + 5 * np.floor_divide(np.asarray(b) - 1987, 5)
+    return np.clip(1 + np.asarray(m_conv) // 3 - 4 * (b0 - 1987), 0, Q_MAX)

@@ -1,0 +1,357 @@
+# Script propio (Claude): genera RÉPLICAS SINTÉTICAS de las tablas del usuario con su esquema exacto
+# (nombres de columnas en minúscula), para desarrollar y probar los notebooks. Se reemplazan por los
+# archivos reales con el mismo nombre en data/usuario/.
+#   - fx, flujos y cambio_fondo se derivan de datos públicos (mindicador, SP valor cuota y patrimonio).
+#   - indices y curvas se construyen con series públicas (FRED, BCCh) y ruido; stock (historia por nemotecnico),
+#     stock_tramo, desarrollo, activos (con un CFI en RFC de duracion 3),
+#     swap, ndf, pensiones, aum_bucket y poblacion son sintéticos, calibrados a totales públicos (SP, FEP N.167).
+#   - Unidades: montos en US$ Mill. (activos, swap, ndf, flujos, pensiones, aum_bucket); emisiones y stock en nominal
+#     de cada bono (UF en los bonos UF, pesos en los bonos en pesos); poblacion en CLP.
+# Librerías externas: numpy, pandas, pyarrow.
+import sys
+import json
+import numpy as np
+import pandas as pd
+
+R, BASE = sys.argv[1], sys.argv[2]
+sys.path.insert(0, f'{BASE}/py')
+import retornos as rt
+
+rng = np.random.default_rng(7)
+U = f'{R}/data/usuario'
+T0 = pd.Timestamp('2026-11-30')
+TRAMOS = ['2y5y', '5y7y', '7y9y', '9y12y', '12y']
+LIM = {'2y5y': (2.0, 5.0), '5y7y': (5.0, 7.0), '7y9y': (7.0, 9.0), '9y12y': (9.0, 12.0), '12y': (12.0, 19.0)}
+
+# ---------------------------------------------------------------- fx (CLP por unidad, fin de mes)
+md = pd.read_csv(f'{BASE}/data/insumos/macro_diario.csv', parse_dates=['fecha']).set_index('fecha')
+fxm = md[['dolar', 'uf']].resample('ME').last().loc['2002-01':'2026-11']
+fx = (fxm.rename(columns={'dolar': 'USD', 'uf': 'UF'}).rename_axis('fecha').reset_index()
+      .melt(id_vars='fecha', var_name='moneda', value_name='tc').sort_values(['fecha', 'moneda']))
+fx.to_csv(f'{U}/fx.csv', index=False)
+dolar0, uf0 = fxm.loc[T0, 'dolar'], fxm.loc[T0, 'uf']
+
+# ---------------------------------------------------------------- flujos por multifondo (US$ Mill.)
+fm = pd.read_csv(f'{BASE}/data/interim/fondos_mensual.csv', parse_dates=['fecha'])
+usd_m = lambda f_: fxm['dolar'].reindex(pd.to_datetime(f_) + pd.offsets.MonthEnd(0)).to_numpy()
+(fm.assign(flujo=lambda df_: df_['flujo_neto_clp'] / usd_m(df_['fecha']) / 1e6,
+           patrimonio=lambda df_: df_['patrimonio_clp'] / usd_m(df_['fecha']) / 1e6)
+ [['fecha', 'flujo', 'patrimonio', 'fondo']].to_csv(f'{U}/flujos.csv', index=False))
+
+# ---------------------------------------------------------------- cambio de fondo: pcje (% del AUM de D+E)
+nf = fm.pivot(index='fecha', columns='fondo', values='flujo_neto_usd')
+A = fm.pivot(index='fecha', columns='fondo', values='patrimonio_usd')
+Ab = A.shift()
+sw = nf - Ab.div(Ab.sum(axis=1), axis=0).mul(nf.sum(axis=1), axis=0)
+pcje = (-(sw['D'] + sw['E']) / (Ab['D'] + Ab['E']) * 100).dropna().loc['2003-06':]
+pcje.rename('pcje').rename_axis('fecha').reset_index().to_csv(f'{U}/cambio_fondo.csv', index=False)
+
+# ---------------------------------------------------------------- indices
+mm = pd.read_csv(f'{BASE}/data/insumos/series_mercado_mensual.csv', parse_dates=['fecha'])
+sup = json.load(open(f'{BASE}/data/interim/supuestos_retornos.json'))
+p = rt.panel_retornos(mm, sup, desde='2003-01-31', hasta='2026-10-31')
+fechas = pd.date_range('2004-01-31', '2026-11-30', freq='ME')
+completo = p.dropna()
+p = p.reindex(fechas)
+faltan = p.isna().any(axis=1)
+p.loc[faltan] = completo.iloc[rng.integers(0, len(completo), faltan.sum())].to_numpy()
+y_cl = mm.set_index('fecha')['IRLTLT01CLM156N'].reindex(fechas).ffill().bfill()
+uf_r = fxm['uf'].reindex(fechas).pct_change().fillna(0.0)
+usd = fxm['dolar'].reindex(fechas)
+dref = pd.read_csv(f'{BASE}/data/normativa/duracion_referencia.csv').assign(
+    tramo=lambda df_: df_['tramo'].map({'2-5': '2y5y', '5-7': '5y7y', '7-9': '7y9y', '9-12': '9y12y', '>12': '12y'}))
+filas = []
+pend = {'2y5y': 1.25, '5y7y': 1.05, '7y9y': 1.0, '9y12y': 0.95, '12y': 0.9}
+for emisor, cat in [('gob', 'RFG'), ('corp', 'RFC')]:
+    for mon in ['clp', 'uf']:
+        for tr in TRAMOS:
+            ix = 'RFC_UF' if cat == 'RFC' else f'{cat}_{mon.upper()}'
+            D0 = dref.query('indice == @ix and tramo == @tr')['duracion'].iloc[0]
+            dur = D0 + 0.15 * rng.standard_normal(len(fechas)).cumsum() / np.sqrt(len(fechas))
+            y = (y_cl - (3.0 if mon == 'uf' else 0.0) + (sup['spread_rfc'] if cat == 'RFC' else 0.0)
+                 + {'2y5y': -0.6, '5y7y': -0.3, '7y9y': -0.1, '9y12y': 0.05, '12y': 0.2}[tr])
+            dy = pend[tr] * p['dy_cl'] + 0.0008 * rng.standard_normal(len(fechas))
+            r_loc = y.shift().bfill() / 1200 - dur * dy
+            valor = 100 * np.cumprod(1 + r_loc.to_numpy())
+            vp = valor * (fxm['uf'].reindex(fechas).to_numpy() if mon == 'uf' else 1.0)
+            filas.append(pd.DataFrame({'fecha': fechas, 'indice': f'{emisor}_{mon}_{tr}', 'categoria': cat,
+                                       'duracion': dur, 'valor': valor, 'valor_pesos': vp}))
+otros = {'ipsa': ('RVN', p['RVN'], None, 'CLP'), 'msci_world': ('RVEDEV', p['RVEDEV'], None, 'USD'),
+         'msci_em': ('RVEEME', p['RVEEME'], None, 'USD'),
+         'us_aggregate_ig': ('RFEIG', p['RFEIG'], 6.4, 'USD'),
+         'us_high_yield': ('RFEHY', 0.45 * p['RFEHY'] + 0.25 * p['RVEDEV'] + 0.002 + 0.006 * rng.standard_normal(len(fechas)), 3.6, 'USD'),
+         'embi_global': ('RFEEME', p['RFEEME'] + 0.15 * p['RVEEME'] + 0.008 * rng.standard_normal(len(fechas)), 6.9, 'USD'),
+         'alternativos_global': ('AA', 0.5 * p['RVEDEV'].rolling(3, min_periods=1).mean() + 0.5 * p['RFEIG'] + 0.002, None, 'USD'),
+         'money_market_clp': ('IIF', p['IIF'], 0.25, 'CLP')}
+for nombre, (cat, r, d, mon) in otros.items():
+    valor = 100 * np.cumprod(1 + r.to_numpy())
+    filas.append(pd.DataFrame({'fecha': fechas, 'indice': nombre, 'categoria': cat,
+                               'duracion': np.nan if d is None else d + 0.1 * rng.standard_normal(len(fechas)),
+                               'valor': valor, 'valor_pesos': valor * (usd.to_numpy() if mon == 'USD' else 1.0)}))
+pd.concat(filas).to_csv(f'{U}/indices.csv', index=False)
+
+# ---------------------------------------------------------------- curvas (fecha, id_curva, plazo en anios, tasa en %)
+# Nelson-Siegel (lambda = 2) que pasa por las tasas publicas: USD por TB3MS, GS5 y GS10; CLP por la tasa a 3 meses y
+# la de 10 anios con curvatura AR(1). UF = CLP - compensacion inflacionaria; corporativas, swaps y RFE = base + spread.
+rng2 = np.random.default_rng(99)
+PLAZOS = np.array([0.25, 0.5, 1, 2, 3, 5, 7, 10, 15, 20, 30])
+f1 = lambda t_: (1 - np.exp(-t_ / 2.0)) / (t_ / 2.0)
+B_ns = lambda t_: np.stack([np.ones_like(t_), f1(t_), f1(t_) - np.exp(-t_ / 2.0)], -1)
+
+
+def ar1(sd_, rho_=0.9):
+    e_ = rng2.normal(0, sd_ * np.sqrt(1 - rho_ ** 2), len(fechas))
+    x_ = np.zeros(len(fechas))
+    for i_ in range(1, len(fechas)):
+        x_[i_] = rho_ * x_[i_ - 1] + e_[i_]
+    return x_
+
+
+tasas = mm.set_index('fecha').reindex(fechas).ffill().bfill()
+ust = np.linalg.solve(B_ns(np.array([0.25, 5.0, 10.0])), tasas[['TB3MS', 'GS5', 'GS10']].to_numpy().T).T @ B_ns(PLAZOS).T
+cv = ar1(0.4)
+Xc = B_ns(np.array([0.25, 10.0]))
+beta_c = np.linalg.solve(Xc[:, :2], (tasas[['IR3TIB01CLM156N', 'IRLTLT01CLM156N']].to_numpy() - cv[:, None] * Xc[:, 2][None]).T).T
+gob_clp = beta_c @ B_ns(PLAZOS)[:, :2].T + cv[:, None] * B_ns(PLAZOS)[:, 2][None]
+gob_uf = gob_clp - (3.0 + ar1(0.3))[:, None]
+spr = (tasas['BAA'] - tasas['AAA']).to_numpy()
+spr = spr - spr.mean()
+curvas = {'gob_clp': gob_clp, 'gob_uf': gob_uf,
+          'corp_clp': gob_clp + 0.9 + ar1(0.15)[:, None] + 0.03 * PLAZOS[None] ** 0.5,
+          'corp_uf': gob_uf + 1.0 + ar1(0.15)[:, None] + 0.03 * PLAZOS[None] ** 0.5,
+          'swap_camara_clp': gob_clp + 0.10 + ar1(0.08)[:, None],
+          'swap_sofr_usd': ust - 0.10 + ar1(0.05)[:, None],
+          }
+pd.concat([pd.DataFrame({'fecha': np.repeat(fechas, len(PLAZOS)), 'id_curva': k, 'plazo': np.tile(PLAZOS, len(fechas)), 'tasa': v.ravel()})
+           for k, v in curvas.items()]).to_csv(f'{U}/curvas.csv', index=False)
+
+# ---------------------------------------------------------------- emisiones, desarrollo y activos (foto t0, CLP)
+# Emisiones 2004-2026: RFG (gob_clp BTP, gob_uf BTU) y RFC (corp_uf BEU, corp_clp BEP; 30% amortizables). Cupon anual
+# igual a la tasa de su curva al plazo en la fecha de emision (tir_emision); stock en CLP a la fecha de emision.
+# Las AFP tienen una fraccion de cada bono vigente, inclinada hacia los largos para que la duracion modificada
+# promedio de la RFL sea 10 anios; las clases agregadas vienen en una fila por fondo (RFE con duracion fisica 10).
+pat = fm.query('fecha == @T0').set_index('fondo')['patrimonio_clp']
+cart = pd.read_csv(f'{BASE}/data/interim/cartera_fondo_t0.csv').set_index('fondo')
+w_mf = cart.div(cart.sum(axis=1), axis=0)
+tot_cat = (w_mf.mul(pat, axis=0)).sum()
+rng3 = np.random.default_rng(11)
+c_hist = {k: pd.DataFrame(v, index=fechas, columns=PLAZOS) for k, v in curvas.items()}
+uf_m = fxm['uf']
+PREF = {'gob_clp': 'BTP', 'gob_uf': 'BTU', 'corp_uf': 'BEU', 'corp_clp': 'BEP'}
+x_real = {'RFG': 160e6, 'RFC': 90e6}
+emis, des = [], []
+for anio in range(2004, 2027):
+    for cat, n_e, p_uf, tenores in [('RFG', 10, 0.55, [2, 5, 5, 10, 10, 20, 30]), ('RFC', 40, 0.90, list(range(3, 26)))]:
+        x_real[cat] *= np.exp((0.03 if cat == 'RFG' else 0.025) + (0.12 if cat == 'RFG' else 0.10) * rng3.standard_normal())
+        for i, m_uf in enumerate(rng3.dirichlet(np.ones(n_e) * 2.0) * x_real[cat]):
+            uf_b = rng3.random() < p_uf
+            curva = ('gob_uf' if uf_b else 'gob_clp') if cat == 'RFG' else ('corp_uf' if uf_b else 'corp_clp')
+            fe = min(pd.Timestamp(anio, int(rng3.integers(1, 13)), 15), T0 - pd.Timedelta(days=30))
+            ten = int(rng3.choice(tenores))
+            fila = c_hist[curva].iloc[max(c_hist[curva].index.searchsorted(fe) - 1, 0)]
+            tir = float(np.interp(ten, PLAZOS, fila))
+            cup = max(tir, 0.5)
+            t_ = np.arange(1, ten + 1)
+            am = np.zeros(ten)
+            if cat == 'RFC' and rng3.random() < 0.3 and ten >= 4:
+                am[ten // 2:] = 100.0 / (ten - ten // 2)
+            else:
+                am[-1] = 100.0
+            saldo = 100.0 - np.concatenate([[0.0], np.cumsum(am)[:-1]])
+            nem = f'{PREF[curva]}{anio % 100:02d}{len(emis):05d}'
+            uf_e = uf_m.iloc[max(uf_m.index.searchsorted(fe) - 1, 0)]
+            emis.append((fe, nem, m_uf if curva.endswith('uf') else m_uf * uf_e, fe + pd.DateOffset(years=ten), tir, cat, curva))
+            des.append(pd.DataFrame({'nemotecnico': nem, 'fecha_flujo': [fe + pd.DateOffset(years=int(k)) for k in t_],
+                                     'pcje_cupon': cup * saldo / 100, 'pcje_vencimiento': am}))
+emis = pd.DataFrame(emis, columns=['fecha_emision', 'nemotecnico', 'stock', 'fecha_vencimiento', 'tir_emision', 'categoria', 'id_curva'])
+des = pd.concat(des)
+des.to_csv(f'{U}/desarrollo.csv', index=False)
+# historia del stock en circulacion por nemotecnico (nominal vigente) a cada diciembre y al t0, y stock total por tipo de
+# activo y tramo de plazo al vencimiento (US$ Mill., a la par) con los tramos de los indices
+FH = [pd.Timestamp(y_, 12, 31) for y_ in range(2004, T0.year)] + [T0]
+TRM = pd.read_excel(f'{R}/data/normativa/limites_parametros.xlsx', sheet_name='tramos_indice')
+hist = []
+for d_ in FH:
+    am_ = des[des['fecha_flujo'] <= d_].groupby('nemotecnico')['pcje_vencimiento'].sum()
+    v_ = (emis[(emis['fecha_emision'] <= d_) & (emis['fecha_vencimiento'] > d_)]
+          .assign(stock=lambda df_: df_['stock'] * (1 - df_['nemotecnico'].map(am_).fillna(0.0) / 100), fecha=d_,
+                  plazo=lambda df_: (df_['fecha_vencimiento'] - d_).dt.days / 365.25))
+    hist.append(v_)
+hist = pd.concat(hist).query('stock > 1e-9')
+hist[['fecha', 'nemotecnico', 'stock']].to_csv(f'{U}/stock.csv', index=False)
+fx_d = lambda c_, d_: fxm[c_].iloc[max(fxm.index.searchsorted(d_, side='right') - 1, 0)]
+(hist.assign(tramo=lambda df_: [int(TRM.query('tipo_activo == @c_ and plazo_desde <= @p_ < plazo_hasta')['tramo'].iloc[0]) for c_, p_ in zip(df_['categoria'], df_['plazo'])],
+             usd=lambda df_: df_['stock'] * np.where(df_['id_curva'].str.endswith('uf'), [fx_d('uf', d_) for d_ in df_['fecha']], 1.0)
+             / np.array([fx_d('dolar', d_) for d_ in df_['fecha']]) / 1e6)
+ .groupby(['fecha', 'categoria', 'tramo'], as_index=False)['usd'].sum()
+ .rename(columns={'categoria': 'tipo_activo', 'usd': 'stock'}).to_csv(f'{U}/stock_tramo.csv', index=False))
+# valor de mercado y duracion modificada al t0 de los bonos vigentes (curva al t0)
+c0 = {k: v.iloc[-1].to_numpy() for k, v in c_hist.items()}
+vig = emis.query('fecha_vencimiento > @T0').copy()
+f0 = (des.merge(vig[['nemotecnico', 'id_curva']], on='nemotecnico')
+      .assign(t=lambda df_: (df_['fecha_flujo'] - T0).dt.days / 365.25).query('t > 0'))
+f0['y'] = [np.interp(t_, PLAZOS, c0[c_]) / 100 for t_, c_ in zip(f0['t'], f0['id_curva'])]
+f0 = f0.assign(vp=lambda df_: (df_['pcje_cupon'] + df_['pcje_vencimiento']) / 100 * (1 + df_['y']) ** -df_['t'],
+               dv=lambda df_: df_['vp'] * df_['t'] / (1 + df_['y']))
+g0 = f0.groupby('nemotecnico')[['vp', 'dv']].sum()
+vig = vig.join(g0, on='nemotecnico').assign(
+    duracion=lambda df_: df_['dv'] / df_['vp'],
+    nominal=lambda df_: hist.query('fecha == @T0').set_index('nemotecnico')['stock'].reindex(df_['nemotecnico']).to_numpy(),
+    valor=lambda df_: df_['stock'] * df_['vp'] * np.where(df_['id_curva'].str.endswith('uf'), uf0, 1.0))
+# fraccion AFP: base por categoria x exp(beta (D - 10)), acotada a 0,95; beta y bases calzan los totales y D = 10
+def tenencia(beta_):
+    f_ = np.exp(beta_ * (vig['duracion'] - 10.0))
+    for _ in range(50):
+        for c_ in ['RFG', 'RFC']:
+            q_ = vig['categoria'] == c_
+            f_[q_] *= tot_cat[c_] / (np.minimum(f_[q_], 0.95) * vig.loc[q_, 'valor']).sum()
+    return np.minimum(f_, 0.95)
+lo_, hi_ = 0.0, 1.0
+for _ in range(40):
+    b_ = (lo_ + hi_) / 2
+    x_ = tenencia(b_) * vig['valor']
+    lo_, hi_ = (b_, hi_) if np.average(vig['duracion'], weights=x_) < 10.0 else (lo_, b_)
+vig['aum'] = tenencia(b_) * vig['valor']
+act_rfl = vig.query('aum > 0')[['nemotecnico', 'categoria', 'aum', 'duracion', 'id_curva']].assign(fecha=T0)
+print('duracion RFL AFP:', round(np.average(act_rfl['duracion'], weights=act_rfl['aum']), 2),
+      '| participacion AFP en el stock vigente:', (act_rfl.groupby('categoria')['aum'].sum() / vig.groupby('categoria')['valor'].sum()).round(2).to_dict())
+# reparto entre multifondos: tenencia por fondo y categoria = w_mf x patrimonio (ajuste biproporcional), con sesgo de
+# duracion en RFL (fondos conservadores mas cortos)
+sesgo = {'A': 0.00, 'B': 0.00, 'C': 0.02, 'D': -0.04, 'E': -0.10}
+filas_f = []
+for cat, g in act_rfl.groupby('categoria'):
+    obj = (w_mf[cat] * pat).loc[list('ABCDE')].to_numpy()
+    dd = g['duracion'].to_numpy()
+    M = g['aum'].to_numpy()[:, None] * obj[None] * rng3.uniform(0.5, 1.5, (len(g), 5))
+    M = M * np.exp(np.array([sesgo[f_] for f_ in 'ABCDE'])[None] * (dd[:, None] - 10.0))
+    for _ in range(300):
+        M = M * (g['aum'].to_numpy() / M.sum(1))[:, None]
+        M = M * (obj / M.sum(0))[None]
+    for j, f_ in enumerate('ABCDE'):
+        filas_f.append(g.assign(aum=M[:, j] * (0.97 if cat == 'RFC' else 1.0), fondo=f_))
+    if cat == 'RFC':
+        filas_f.append(pd.DataFrame({'fecha': T0, 'nemotecnico': 'CFI', 'categoria': 'RFC', 'aum': 0.03 * M.sum(0), 'duracion': 3.0,
+                                     'id_curva': 'corp_uf', 'fondo': list('ABCDE')}))
+for cat in ['RVN', 'RVEDEV', 'RVEEME', 'RFEIG', 'RFEHY', 'RFEEME', 'AA', 'IIF']:
+    filas_f.append(pd.DataFrame({'fecha': T0, 'nemotecnico': cat, 'categoria': cat, 'aum': (w_mf[cat] * pat).loc[list('ABCDE')].to_numpy(),
+                                 'duracion': 10.0 if cat.startswith('RFE') else np.nan, 'id_curva': np.nan, 'fondo': list('ABCDE')}))
+(pd.concat(filas_f).query('aum > 0').assign(aum=lambda df_: df_['aum'] / dolar0 / 1e6)
+ [['fecha', 'nemotecnico', 'categoria', 'aum', 'duracion', 'id_curva', 'fondo']].to_csv(f'{U}/activos.csv', index=False))
+
+# ---------------------------------------------------------------- derivados (fecha, moneda, nominales, dv01, tc, mtm, sentido)
+# swap: nominales en millones de la moneda del contrato; dv01 por unidad de nominal y pb (+ recibe fija); tc = US$ por
+# unidad de la moneda (1 en USD, 1/dolar en CLP); mtm en US$ Mill.; sentido = -1 siempre.
+# P&L (US$ Mill.) = sentido x dv01 x nominales x dy x tc.
+# Libro: USD (cuadre RFE) con DV01 neto de 80 US$ Mill./pb y CLP (cuadre RFL) con 10 US$ Mill./pb.
+sw_rows = []
+for mon, n_, tot, tc_ in [('USD', 120, 80e6, dolar0), ('CLP', 160, 10e6 * dolar0, 1.0)]:
+    D = rng.uniform(2.0, 10.0, n_)
+    sg = np.where(rng.random(n_) < 0.85, 1.0, -1.0)
+    w = rng.lognormal(0, 0.8, n_) * sg
+    dv_tot = w / w.sum() * tot
+    for d_, dv_, s_ in zip(D, dv_tot, sg):
+        nom = abs(dv_) / (d_ * 1e-4)
+        sw_rows.append((T0, mon, nom / 1e6, s_ * d_ * 1e-4, tc_ / dolar0, rng.normal(0, 0.01) * nom * tc_ / dolar0 / 1e6, -1))
+pd.DataFrame(sw_rows, columns=['fecha', 'moneda', 'nominales', 'dv01', 'tc', 'mtm', 'sentido']).to_csv(f'{U}/swap.csv', index=False)
+# ndf: nominales en US$ Mill. (> 0); tc = 1; mtm en US$ Mill.; sentido -1 venta de US$ (cobertura), +1 compra.
+# P&L (US$ Mill.) = sentido x r_tc x nominales x tc
+ext = tot_cat[['RVEDEV', 'RVEEME', 'RFEIG', 'RFEHY', 'RFEEME']].sum() + 0.5 * tot_cat['AA']
+cob = 0.36 * ext / dolar0
+nd = rng.dirichlet(np.ones(300)) * cob * 1.05
+sen = -np.ones(300)
+nd[:25] = rng.dirichlet(np.ones(25)) * cob * 0.05
+sen[:25] = 1.0
+pd.DataFrame({'fecha': T0, 'moneda': 'USD', 'nominales': nd / 1e6, 'dv01': 0.25e-4, 'tc': 1.0,
+              'mtm': rng.normal(0, 0.01, 300) * nd / 1e6, 'sentido': sen}).to_csv(f'{U}/ndf.csv', index=False)
+
+# ---------------------------------------------------------------- pensiones (montos mensuales del sistema, US$ Mill.)
+fp = pd.date_range('2015-01-31', '2026-11-30', freq='ME')
+ufp = fxm['uf'].reindex(fp)
+tend = np.linspace(0.62, 1.0, len(fp))
+pd.DataFrame({'fecha': fp,
+              'programado': 1188653 * 189334 * ufp.to_numpy() / fxm.loc['2026-08-31', 'uf'] * tend * (1 + 0.01 * rng.standard_normal(len(fp))) / usd_m(fp) / 1e6,
+              'vitalicia': 1.6e11 * ufp.to_numpy() / uf0 * tend * (1 + 0.12 * rng.standard_normal(len(fp))) / usd_m(fp) / 1e6}
+             ).to_csv(f'{U}/pensiones.csv', index=False)
+
+# ---------------------------------------------------------------- aum por bucket FFGG (US$ Mill., t0)
+aff = pd.read_csv(f'{BASE}/data/insumos/aum_ffgg_sep26.csv')
+aum_b = aff['aum_mmusd'].to_numpy() / aff['aum_mmusd'].sum() * pat.sum()
+pd.DataFrame({'bucket': range(1, 11), 'aum': aum_b / dolar0 / 1e6}).to_csv(f'{U}/aum_bucket.csv', index=False)
+
+# ---------------------------------------------------------------- poblacion (foto 30-11-2026)
+cot = pd.read_csv(f'{BASE}/data/insumos/cotizantes_edad_may26.csv')
+edades = np.arange(15, 101)
+c_x = np.zeros((len(edades), 2))
+for r in cot.itertuples():
+    for s, col in enumerate(['hombres', 'mujeres']):
+        m = (edades >= r.edad_min) & (edades <= r.edad_max)
+        c_x[m, s] += getattr(r, col) / m.sum()
+c_x *= np.array([3268740, 2553854]) / c_x.sum(0)
+dens = np.clip(0.30 + 0.32 * np.exp(-0.5 * ((edades - 38) / 14) ** 2), 0.12, 0.65)[:, None] * np.array([1.0, 0.88])
+L = np.array([65, 60])
+cola = np.exp(-np.clip(edades[:, None] - L[None], 0, None) / 4.0)
+n_nj = c_x / dens
+n_nj[edades >= 70] = 0
+n_nj[(edades[:, None] >= L[None]) & (edades[:, None] < 70)] = (c_x / dens * cola)[(edades[:, None] >= L[None]) & (edades[:, None] < 70)]
+n_nj *= (12208155 - 1188653 - 845752) / n_nj.sum()
+q = np.clip(np.exp(-10.5 + 0.095 * edades), 0, 1)[:, None] * np.array([1.0, 0.6])
+surv = np.ones((len(edades), 2))
+for s in range(2):
+    surv[:, s] = np.where(edades >= L[s], np.cumprod(np.r_[1.0, 1 - q[:-1, s]]) / np.cumprod(np.r_[1.0, 1 - q[:-1, s]])[L[s] - 15], 0)
+n_rp = surv / surv.sum(0) * 1188653 * np.array([0.45, 0.55])
+n_rv = surv / surv.sum(0) * 845752 * np.array([0.55, 0.45])
+
+def personas(n, edad, sexo, estado, tipo):
+    n = rng.poisson(n)
+    return pd.DataFrame({'edad': np.repeat(edad, n), 'sexo': np.repeat(sexo, n),
+                         'estado': np.repeat(estado, n), 'tipo_pension': np.repeat(tipo, n)})
+
+bloques = []
+for i, x in enumerate(edades):
+    for s, sx in enumerate(['H', 'M']):
+        bloques += [personas(n_nj[i, s] * dens[i, s], x, sx, 'activo', None),
+                    personas(n_nj[i, s] * (1 - dens[i, s]), x, sx, 'inactivo', None),
+                    personas(n_rp[i, s], x, sx, 'jubilado', 'programado'),
+                    personas(n_rv[i, s], x, sx, 'jubilado', 'vitalicia')]
+pob = pd.concat(bloques, ignore_index=True)
+N = len(pob)
+mes = rng.integers(1, 13, N)
+pob = pob.assign(id=np.arange(1, N + 1), mes_nacimiento=mes,
+                 anio_nacimiento=lambda df_: 2026 - df_['edad'] - (df_['mes_nacimiento'] == 12))
+e = pob['edad'].to_numpy()
+act_ = (pob['estado'] == 'activo').to_numpy()
+jub = (pob['estado'] == 'jubilado').to_numpy()
+rv = (pob['tipo_pension'] == 'vitalicia').to_numpy()
+med = np.where(jub, 3.0e7 * np.exp(-(e - 60) / 15), 1.2e6 * (e - 14) ** 1.25) * np.where(act_, 1.6, 0.8)
+saldo = np.where(rv, 0.0, rng.lognormal(np.log(med), 1.0))
+p_f = np.array([[.22, .56, .13, .04, .05], [.24, .20, .40, .07, .09], [.10, .08, .34, .28, .20],
+                [.00, .05, .40, .28, .27]])
+g = np.where(jub, 3, np.where(e < 35, 0, np.where(e < 51, 1, 2)))
+u = rng.random(N)
+fondo = (u[:, None] > np.cumsum(p_f[g], 1)).sum(1)
+sueldo = np.where(act_, rng.lognormal(np.log(np.where(pob['sexo'] == 'H', 1.12e6, 0.98e6)
+                                             * (0.55 + 0.45 * np.exp(-0.5 * ((e - 45) / 15) ** 2))), 0.65), 0.0)
+pob = pob.assign(aum=saldo, fondo=np.array(list('ABCDE'))[fondo], sueldo=sueldo)
+dos = pob.sample(frac=0.06, random_state=3).query('estado != "jubilado"')
+frac = rng.uniform(0.2, 0.8, len(dos))
+otro = np.array(list('ABCDE'))[np.clip(pd.Series(dos['fondo']).map('ABCDE'.index).to_numpy() + rng.choice([-1, 1], len(dos)), 0, 4)]
+segundo = dos.assign(aum=dos['aum'].to_numpy() * (1 - frac), fondo=otro)
+pob.loc[dos.index, 'aum'] = dos['aum'].to_numpy() * frac
+pob = pd.concat([pob, segundo], ignore_index=True)
+# ajuste biproporcional: AUM por bucket FFGG (anio de nacimiento) y por multifondo (patrimonio t0)
+edad_31 = 2026 - pob['anio_nacimiento'].to_numpy()
+bucket = np.where(edad_31 < 35, 1, np.where(edad_31 >= 75, 10, 2 + (edad_31 - 35) // 5))
+fi = pob['fondo'].map('ABCDE'.index).to_numpy()
+fila, col = aum_b, pat.loc[list('ABCDE')].to_numpy()
+r_, c_ = np.ones(10), np.ones(5)
+M = np.zeros((10, 5))
+np.add.at(M, (bucket - 1, fi), pob['aum'].to_numpy())
+for _ in range(200):
+    r_ = fila / (M * c_[None]).sum(1)
+    c_ = col / (M * r_[:, None]).sum(0)
+pob['aum'] = pob['aum'].to_numpy() * r_[bucket - 1] * c_[fi]
+(pob[['edad', 'aum', 'fondo', 'estado', 'sueldo', 'sexo', 'tipo_pension', 'id', 'anio_nacimiento', 'mes_nacimiento']]
+ .to_parquet(f'{U}/poblacion.parquet', index=False))
+print('filas poblacion', len(pob), 'ids', pob['id'].nunique(), 'AUM', pob['aum'].sum() / 1e12, 'bill. CLP')
+print('AUM por fondo', (pob.groupby('fondo')['aum'].sum() / pat - 1).abs().max(), 'error bucket',
+      np.abs(np.bincount(bucket - 1, pob['aum'], 10) / aum_b - 1).max())

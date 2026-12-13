@@ -1,0 +1,78 @@
+"""Carteras: programa lineal de la RFL sobre la escalera de bonos (FFGG) con tope de stock, corredor de duracion y
+costo de transaccion.
+
+Modulo propio (Claude). Librerias externas: numpy, highspy (HiGHS).
+"""
+import numpy as np
+import highspy
+
+
+class LPEscalera:
+    """Programa lineal de la RFL de G fondos sobre S peldanios. La estructura de la matriz es fija; en cada
+    resolucion cambian los coeficientes de duracion, los lados derechos y las cotas.
+
+    Variables por fondo g y peldanio s: compra b >= 0 y venta 0 <= q <= x (CLP); compra fuera de stock f_{g,c} por
+    categoria (queda en IIF); deficit s_g y exceso e_g frente al corredor, y desvio bajo d_g y sobre o_g frente a la
+    duracion preferida (CLP x anios).
+
+    $$\\min\\ \\sum c_s(b+q)+M\\sum f+\\kappa\\sum_g(s_g+e_g)+\\epsilon\\sum_g(d_g+o_g)$$
+    s.a. $\\sum_{s\\in c}(b-q)+f_{g,c}=T_{g,c}-\\sum_{s\\in c}x_{g,s}$;
+    $\\sum_g(b-q)_{g,s}\\le\\max(\\bar N_s-\\sum_gx_{g,s},0)$;
+    $\\underline D_gT_g\\le\\sum_sD_s(x+b-q)_{g,s}+s_g$, $\\sum_sD_s(x+b-q)_{g,s}-e_g\\le\\overline D_gT_g$;
+    $\\sum_sD_s(x+b-q)_{g,s}+d_g-o_g=D^\\star_gT_g$,
+    con $T_g=T_{g,RFG}+T_{g,RFC}$ y $D^\\star_g$ el centro del corredor (E6-E10) o la duracion de mercado (sin
+    corredor, donde las cotas del corredor no aplican). $\\kappa$ (1) hace casi duro el corredor; $\\epsilon$ (1e-3 por
+    anio de desvio) supera el costo de acercarse a la duracion preferida cuando el stock lo permite."""
+
+    def __init__(self, G, cat_s, M_fuera=10.0, kappa=1.0, eps=1e-3):
+        S = len(cat_s)
+        self.G, self.S, self.cat = G, S, np.asarray(cat_s)
+        nb = G * S
+        g_, s_ = np.repeat(np.arange(G), S), np.tile(np.arange(S), G)
+        r0 = 2 * G + S
+        r_cat, r_cap = 2 * g_ + self.cat[s_], 2 * G + s_
+        fil_bq = np.stack([r_cat, r_cap, r0 + g_, r0 + G + g_, r0 + 2 * G + g_], 1).ravel()
+        gg = np.arange(G)
+        fil = np.concatenate([fil_bq, fil_bq, np.arange(2 * G), r0 + gg, r0 + G + gg, r0 + 2 * G + gg, r0 + 2 * G + gg])
+        self.nv = 2 * nb + 2 * G + 4 * G
+        self.nr = r0 + 3 * G
+        self.start = np.concatenate([np.arange(0, 10 * nb + 1, 5), 10 * nb + 1 + np.arange(6 * G)]).astype(np.int32)
+        self.index = fil.astype(np.int32)
+        self.nb, self.M, self.kappa, self.eps = nb, M_fuera, kappa, eps
+        self.h = highspy.Highs()
+        self.h.setOptionValue('output_flag', False)
+
+    def resolver(self, x, D, cap, T, lo, hi, D_obj, c):
+        """x (G, S), D (S,), cap (S,), T (G, 2), lo, hi (G,) corredor (NaN = sin corredor), D_obj (G,) duracion
+        preferida, c (S,) costo por CLP transado. Devuelve nueva tenencia (G, S), compra fuera de stock (G, 2), deficit
+        y exceso frente al corredor (G,) y lo transado b + q (G, S)."""
+        G, S, nb = self.G, self.S, self.nb
+        esc = max(T.sum(), 1.0)
+        xs, Ts, caps = x / esc, T / esc, cap / esc
+        Dg = np.tile(D, G)
+        v_b = np.stack([np.ones(nb), np.ones(nb), Dg, Dg, Dg], 1).ravel()
+        val = np.concatenate([v_b, -v_b, np.ones(2 * G), np.ones(G), -np.ones(G), np.ones(G), -np.ones(G)])
+        sx_c = np.stack([(xs * (self.cat == k)).sum(1) for k in range(2)], 1)
+        dx = xs @ D
+        Tt = Ts.sum(1)
+        r_eq = (Ts - sx_c).ravel()
+        r_cap = np.maximum(caps - xs.sum(0), 0.0)
+        inf = highspy.kHighsInf
+        con = ~np.isnan(lo)
+        lp = highspy.HighsLp()
+        lp.num_col_, lp.num_row_ = self.nv, self.nr
+        lp.col_cost_ = np.concatenate([np.tile(c, G), np.tile(c, G), np.full(2 * G, self.M), np.full(2 * G, self.kappa), np.full(2 * G, self.eps)])
+        lp.col_lower_ = np.zeros(self.nv)
+        lp.col_upper_ = np.concatenate([np.where(np.tile(cap, G) > 0, inf, 0.0), xs.ravel(), np.full(6 * G, inf)])
+        r_ob = D_obj * Tt - dx
+        lp.row_lower_ = np.concatenate([r_eq, np.full(S, -inf), np.where(con, np.nan_to_num(lo) * Tt - dx, -inf), np.full(G, -inf), r_ob])
+        lp.row_upper_ = np.concatenate([r_eq, r_cap, np.full(G, inf), np.where(con, np.nan_to_num(hi) * Tt - dx, inf), r_ob])
+        lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
+        lp.a_matrix_.start_, lp.a_matrix_.index_, lp.a_matrix_.value_ = self.start, self.index, val
+        lp.a_matrix_.num_col_, lp.a_matrix_.num_row_ = self.nv, self.nr
+        self.h.passModel(lp)
+        self.h.run()
+        z = np.array(self.h.getSolution().col_value) * esc
+        b, q = z[:nb].reshape(G, S), z[nb:2 * nb].reshape(G, S)
+        return dict(x=np.maximum(x + b - q, 0.0), fuera=z[2 * nb:2 * nb + 2 * G].reshape(G, 2),
+                    deficit=z[2 * nb + 2 * G:2 * nb + 3 * G], exceso=z[2 * nb + 3 * G:2 * nb + 4 * G], transado=b + q)

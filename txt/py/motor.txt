@@ -1,0 +1,698 @@
+"""Motor mensual: orquesta demografia (demografia.py), mercados y derivados (retornos.py), la escalera de bonos con su
+motor de emisiones (bonos.py), cambio de fondo, reportafoleo anual (rebalanceo.py) y el programa lineal de la RFL de
+los FFGG (portafolios.py).
+
+Modulo propio (Claude). Librerias externas: numpy.
+
+Dos regimenes con costo, la misma demografia, los mismos mercados y las mismas emisiones (eje v de VARIANTES, de
+largo 1):
+  MF:    desde la foto del t0; en cada diciembre reportafolea hacia su composicion de activos y, en el contrafactual
+         desde diciembre de 2027 (primer reportafoleo tras la conversion), hacia el benchmark FFGG de sus propios
+         afiliados, con costo de transaccion (zona sin transar c/gamma) y Cuadro A.
+  FFGG:  conversion al 31-03-2027; en cada diciembre reportafolea dentro de las bandas con costo.
+
+Cartera de cada fondo: clases agregadas a (CLP por categoria), tenencia por peldanio de la escalera h (nominal; RFG y
+RFC), caja (teorica), libro de swaps por moneda y nodo DV01 dv, MtM y garantia posteada g (en la moneda). Solo los
+swaps USD postean garantia: g_USD = max(-MtM_USD, 0) y g_CLP = 0. Patrimonio:
+  NAV = sum a + sum h P u + caja + MtM_CLP + (g_USD + MtM_USD) tc,
+de modo que la garantia posteada neta del MtM USD negativo vale 0 y el MtM positivo cuenta, pero no es invertible; el
+MtM CLP se lleva en el patrimonio con su signo y se liquida en caja al vencer o al cerrar.
+Forwards UF/CLP (fwd): UF vendidas a plazo por toda la RFL en UF (escalera RFG UF y RFC UF, y el CFI si su curva es
+UF). El nocional en UF se fija en cada reportafoleo (diciembre y conversion), se renueva cada mes sin carry, como los
+NDF: P&L = -fwd (UF_t - UF_{t-1}) a caja, con costo costo_fwd_uf_pb sobre el nocional. No cuentan en el LED ni postean
+garantia; se trasladan en especie con la cartera.
+El CFI (cfi) es una posicion RFC fuera de la escalera: cuenta en RFC para los pesos, la duracion y el DV01, no se compra
+ni se vende (solo se traslada en especie y paga su parte de los costos), y rinde cada mes
+  V_t = V_{t-1} (1 - D dy_t 1e-4) UF_t / UF_{t-1},
+con dy la variacion del nodo DV01 de su duracion en la curva de su rol y el reajuste UF solo si su curva es UF. En el
+reportafoleo de los FFGG, el objetivo RFC de la escalera es el objetivo RFC menos el CFI.
+
+Mes t:
+  1. demografia y cambio de fondo (MF) sobre los saldos por cohorte;
+  2. el flujo neto X = aportes - pagos RP - primas RV - herencias + cambio de fondo + caja se prorratea antes de los
+     retornos sobre la cartera invertible (la RFL compra a prorrata del stock de mercado de su categoria y vende a
+     prorrata de su tenencia; lo que no cabe en el stock libre queda en IIF);
+  3. retornos de las clases agregadas, precio de la escalera por DV01 de su nodo; cupones y amortizaciones a caja;
+     P&L NDF a caja;
+  4. swaps: P&L = -sum_k DV01_k dy_k; USD: si el MtM baja, el aumento de garantia se financia vendiendo segun
+     regla_garantia; si sube, la garantia devuelta va a caja; el MtM decae en 1/plazo_swap_meses (vencimientos): el
+     positivo se cobra a caja y el negativo se paga con la garantia. CLP: sin garantia; lo que vence se liquida en
+     caja con su signo;
+  5. retorno del fondo r = NAV_fin / (NAV_ini + X) - 1, que se aplica a los saldos;
+  6. FFGG: las cohortes que cambian de etiqueta trasladan su parte de la cartera en especie.
+Diciembre: la escalera baja un peldanio, entran las emisiones del anio y se revaloriza exacto; reportafoleo por
+categoria (rebalanceo.resolver con costo); RFL: FFGG por programa lineal sobre la escalera con tope de stock,
+corredor (E6-E10) y costo; MF compra a prorrata del stock libre y vende a prorrata de su tenencia. Luego el enganche anual por
+DV01 total por moneda: objetivo = DV01 del benchmark - DV01 fisico (USD sobre la RFE, CLP sobre la RFL), LED en los MF y
+FFGG, cierre del exceso contra la garantia y costo de transar swaps en las variantes con costo.
+Benchmark (tracking error y enganche): pesos objetivo con la cobertura del benchmark, RFE con la duracion del indice y
+RFL de duracion de mercado (MF y E1-E5) o del centro del corredor (E6-E10). No tiene swaps.
+"""
+from concurrent.futures import ProcessPoolExecutor
+
+import numpy as np
+
+from normativa import CATEGORIAS, RFL, RFE, RVE, etapa_de_q, q_cohorte
+import rebalanceo as rb
+import retornos as rt
+import bonos as bn
+from portafolios import LPEscalera
+from demografia import Poblacion
+
+K = len(CATEGORIAS)
+IX = {c: i for i, c in enumerate(CATEGORIAS)}
+I_RFL = [IX[c] for c in RFL]
+I_RFE = [IX[c] for c in RFE]
+I_RVE = [IX[c] for c in RVE]
+I_EXT = I_RVE + I_RFE
+I_IIF = IX['IIF']
+AGR = np.ones(K, bool)
+AGR[I_RFL] = False
+VARIANTES = ['costo']
+GAR = np.array([0.0, 1.0])
+BALDES = ['RVE', 'RFL5', 'RFL']
+FLUJOS = ['flujo neto', 'cambio de fondo', 'rebalanceo', 'garantia']
+COSTOS = ['rebalanceo', 'cambio de fondo', 'NDF', 'swaps', 'forward UF']
+
+
+EJE0 = {'pcje', 'dur_mkt', 'mv_mkt', 'emision', 'tc', 'uf', 'n_nj', 'n_rp', 'ingresos', 'muertes', 'jubilados', 'aporte',
+        'crp_out', 'cotizantes'}
+COMUNES = {'Qc', 'Ec', 'q_lab', 'meses_lp', 'rol_s', 'cat_s'}
+
+
+def _bloque(a):
+    """Corre simular para un bloque de trayectorias con su propia semilla (en un proceso aparte)."""
+    est, fechas, m_conv, cop_r, merc, cart, demo, par, cop_p, r_ini, meses_lp, n_b, ss = a
+    rng = np.random.default_rng(ss)
+    F = rt.simular_factores(cop_r, n_b, len(fechas) - 1, rng)
+    return simular(est, fechas, m_conv, F, merc, cart, demo, par, cop_p, r_ini, rng, meses_lp)
+
+
+def simular_paralelo(est, fechas, m_conv, cop_r, merc, cart, demo, par, cop_p, r_ini, meses_lp, n, bloques, procesos):
+    """Divide las n trayectorias en `bloques` con semillas independientes (SeedSequence(semilla).spawn(bloques)) y los
+    corre en `procesos` procesos; une las salidas por el eje de trayectorias (eje 1 en las salidas por variante, eje 0
+    en las de mercado y demografia). El resultado depende de n, la semilla y el numero de bloques, no del numero de
+    procesos."""
+    bloques = min(bloques, n)
+    ss = np.random.SeedSequence(int(par['semilla'])).spawn(bloques)
+    nb = np.diff(np.linspace(0, n, bloques + 1).astype(int))
+    args = [(est, fechas, m_conv, cop_r, merc, cart, demo, par, cop_p, r_ini, meses_lp, int(nb[i]), ss[i]) for i in range(bloques)]
+    with ProcessPoolExecutor(max_workers=procesos) as ex:
+        res = list(ex.map(_bloque, args))
+    out = {}
+    for k in list(res[0]):
+        partes = [r_.pop(k) for r_ in res]
+        out[k] = partes[0] if k in COMUNES else np.concatenate(partes, axis=0 if k in EJE0 else 1)
+    return out
+
+
+def etiquetas(cohortes, T, m_conv):
+    """q por cohorte (T+1, C), etapa (T+1, C), indicadora cohorte-etiqueta (T+1, C, 10) y q de cada etiqueta (T+1, 10)."""
+    Qc = np.stack([q_cohorte(cohortes, max(m - m_conv, 0)) for m in range(T + 1)])
+    Ec = etapa_de_q(Qc) - 1
+    OH = np.eye(10)[Ec]
+    q_lab = np.stack([[Qc[m][Ec[m] == l][0] for l in range(10)] for m in range(T + 1)])
+    return Qc, Ec, OH, q_lab
+
+
+def cierre(dv0, dv1):
+    """Fraccion del libro vigente que se cierra al pasar del DV01 dv0 al objetivo dv1: todo si cambia de signo,
+    el exceso si el objetivo es menor, nada si es mayor (los swaps nuevos entran con MtM 0)."""
+    a0, a1 = np.abs(dv0), np.abs(dv1)
+    return np.where(dv0 * dv1 < 0, 1.0, np.where(a1 < a0, 1 - a1 / np.maximum(a0, 1e-12), 0.0)) * (a0 > 0)
+
+
+class Cartera:
+    """Cartera de G fondos por variante y trayectoria (ver el encabezado del modulo)."""
+
+    def __init__(self, V, n, G, S):
+        self.a, self.h, self.caja = np.zeros((V, n, G, K)), np.zeros((V, n, G, S)), np.zeros((V, n, G))
+        self.mtm, self.dv, self.g = np.zeros((V, n, G, 2)), np.zeros((V, n, G, 2, 4)), np.zeros((V, n, G, 2))
+        self.cfi = np.zeros((V, n, G))
+        self.fwd = np.zeros((V, n, G))
+
+
+def tcv(tc):
+    """Tipo de cambio por moneda del libro [CLP, USD] (n, 2) alineado como (1, n, 1, 2)."""
+    return np.stack([np.ones_like(tc), tc], -1)[None, :, None, :]
+
+
+def x_rfl(c, esc):
+    """Valor en CLP de la tenencia por peldanio (V, n, G, S)."""
+    return c.h * esc.Pu[None, :, None, :]
+
+
+def valores(c, esc):
+    """Valor por categoria (V, n, G, K): clases agregadas y RFG y RFC desde la escalera."""
+    v = c.a.copy()
+    x = x_rfl(c, esc)
+    v[..., I_RFL[0]] = (x * (esc.cat == 0)).sum(-1)
+    v[..., I_RFL[1]] = (x * (esc.cat == 1)).sum(-1) + c.cfi
+    return v
+
+
+def nav(c, esc, tc):
+    return valores(c, esc).sum(-1) + c.caja + ((c.g + c.mtm) * tcv(tc)).sum(-1)
+
+
+def duracion_rfl(c, esc, Dc):
+    """Duracion de la RFL fisica (escalera y CFI con duracion Dc) (V, n, G)."""
+    x = x_rfl(c, esc)
+    return ((x * esc.D[None, :, None, :]).sum(-1) + c.cfi * Dc) / np.maximum(x.sum(-1) + c.cfi, 1e-9)
+
+
+def comprar(c, esc, k, monto):
+    """Compra (monto > 0) a prorrata del stock de mercado de la categoria k o vende (monto < 0) a prorrata de la
+    tenencia. monto (V, n, G) en CLP. La tenencia conjunta de los G fondos no supera el stock de cada peldanio: lo que
+    no cabe queda en IIF. Devuelve la compra que no cupo (V, n, G)."""
+    m = esc.cat == k
+    mv = esc.mv() * m
+    sh = mv / np.maximum(mv.sum(-1, keepdims=True), 1e-12)
+    x = x_rfl(c, esc) * m
+    f = np.minimum(np.maximum(-monto, 0) / np.maximum(x.sum(-1), 1e-12), 1.0)
+    c.h = c.h * (1 - m * f[..., None])
+    des = np.maximum(monto, 0)[..., None] * sh[None, :, None, :]
+    libre = np.maximum(mv[None] - x_rfl(c, esc).sum(2), 0.0)
+    phi = np.minimum(libre / np.maximum(des.sum(2), 1e-12), 1.0)[:, :, None, :]
+    c.h = c.h + des * phi / np.maximum(esc.Pu, 1e-12)[None, :, None, :]
+    fuera = (des * (1 - phi)).sum(-1)
+    c.a[..., I_IIF] += fuera
+    return fuera
+
+
+def prorratear(c, esc, X):
+    """Reparte el flujo X (V, n, G) sobre la cartera invertible a prorrata de cada categoria (RFL segun comprar).
+    Devuelve el cambio de valor por categoria (V, n, G, K) y la compra RFL que no cupo en el stock (V, n, G)."""
+    v = valores(c, esc)
+    inv = v.sum(-1)
+    fr = np.divide(X, inv, out=np.zeros_like(X), where=inv > 0)
+    c.a = c.a * (1 + fr[..., None])
+    fuera = sum(comprar(c, esc, k, fr * v[..., ik]) for k, ik in enumerate(I_RFL))
+    c.a[..., I_IIF] += np.where(inv > 0, 0.0, X)
+    return valores(c, esc) - v, fuera
+
+
+def vender_regla(c, esc, monto, regla):
+    """Vende monto (V, n, G) en CLP para postear garantia: primero el balde regla[:, 0], luego regla[:, 1] y el resto
+    a prorrata de la cartera invertible. Baldes: RVE (renta variable extranjera), RFL5 (peldanios con D < 5) y RFL.
+    Devuelve lo vendido por etapa (V, n, G, 3)."""
+    corto = (esc.D < 5.0)[None, :, None, :]
+    rve = np.isin(np.arange(K), I_RVE).astype(float)
+    pend, out = monto.copy(), np.zeros(monto.shape + (3,))
+    for e in range(2):
+        cod = regla[:, e]
+        wa = (cod == 0)[:, None] * rve[None]
+        ws = (cod == 1)[None, None, :, None] * corto + (cod == 2)[None, None, :, None] * 1.0
+        vb = (c.a * wa).sum(-1) + (x_rfl(c, esc) * ws).sum(-1)
+        s = np.minimum(pend, vb)
+        f = np.divide(s, vb, out=np.zeros_like(s), where=vb > 0)
+        c.a = c.a * (1 - wa * f[..., None])
+        c.h = c.h * (1 - ws * f[..., None])
+        pend, out[..., e] = pend - s, s
+    inv = valores(c, esc).sum(-1) - c.cfi
+    f = np.minimum(np.divide(pend, inv, out=np.zeros_like(pend), where=inv > 0), 1.0)
+    c.a, c.h = c.a * (1 - f[..., None]), c.h * (1 - f[..., None])
+    out[..., 2] = f * inv
+    return out
+
+
+def swaps_mes(c, esc, dy_c, dy_u, tc1, dec, regla):
+    """Un mes del libro de swaps y su garantia (solo USD). dy_c, dy_u (n, 4) en pb. Devuelve P&L en CLP (V, n, G, 2),
+    posteo, devolucion a caja, MtM USD positivo cobrado al vencer, liquidacion CLP al vencer con signo (CLP, (V, n, G)),
+    compra spot neta de US$ y ventas por etapa de la regla."""
+    T1 = tcv(tc1)
+    pl = np.stack([rt.pnl_swap(c.dv[..., 0, :], dy_c[None, :, None, :]), rt.pnl_swap(c.dv[..., 1, :], dy_u[None, :, None, :])], -1)
+    m1 = c.mtm + pl
+    need = np.maximum(-m1, 0.0) * GAR
+    d = need - c.g
+    post, dev = (np.maximum(d, 0) * T1).sum(-1), (np.maximum(-d, 0) * T1).sum(-1)
+    c.caja += dev
+    vend = vender_regla(c, esc, post, regla)
+    dlt = m1 * (1 - dec)
+    lib = np.maximum(dlt[..., 1], 0) * T1[..., 1]
+    liq = dlt[..., 0]
+    c.caja += lib + liq
+    c.mtm = m1 - dlt
+    c.g = np.maximum(-c.mtm, 0.0) * GAR
+    return pl * T1, post, dev, lib, liq, d[..., 1], vend
+
+
+def liberar(c, tc):
+    """Garantia USD en exceso de max(-MtM, 0) (por neteo al trasladar carteras) vuelve a caja. Devuelve el monto (CLP)."""
+    need = np.maximum(-c.mtm, 0.0) * GAR
+    ex = ((c.g - need) * tcv(tc)).sum(-1)
+    c.caja += ex
+    c.g = need
+    return ex
+
+
+def trasladar(c, P, dest):
+    """Traslado en especie: dest[b] += sum_a P[a, b] c[a]. P (V, n, Ga, Gb)."""
+    dest.a += np.einsum('vnab,vnak->vnbk', P, c.a)
+    dest.h += np.einsum('vnab,vnas->vnbs', P, c.h)
+    dest.caja += np.einsum('vnab,vna->vnb', P, c.caja)
+    dest.mtm += np.einsum('vnab,vnac->vnbc', P, c.mtm)
+    dest.g += np.einsum('vnab,vnac->vnbc', P, c.g)
+    dest.dv += np.einsum('vnab,vnack->vnbck', P, c.dv)
+    dest.cfi += np.einsum('vnab,vna->vnb', P, c.cfi)
+    dest.fwd += np.einsum('vnab,vna->vnb', P, c.fwd)
+
+
+def simular(est, fechas, m_conv, F, merc, cart, demo, par, cop_p, r_ini, rng, meses_lp):
+    n, T, _ = F.shape
+    V = len(VARIANTES)
+    COH = est['cohortes']
+    C = len(COH)
+    anios, meses = fechas.year.to_numpy(), fechas.month.to_numpy()
+    Qc, Ec, OH, q_lab = etiquetas(COH, T, m_conv)
+    m_b = next((m for m in range(m_conv + 1, T + 1) if meses[m] == 12), T + 1)
+    pob = Poblacion(est, demo, par, n)
+    merc.reiniciar(n)
+    esc = bn.Escalera(n=n, **cart['escalera'])
+    S = esc.N.shape[1]
+    gam, cvec = cart['gamma'], cart['c'][None]
+    con = np.ones(V)
+    c_s = np.where(esc.cat == 0, cart['c'][I_RFL[0]], cart['c'][I_RFL[1]])[None]
+    c_sw = np.array([par['costo_swap_pb_clp'], par['costo_swap_pb_usd']])
+    her = 1 - par['sobrevivencia_rp']
+    dec = 1 - 1 / par['plazo_swap_meses']
+    shock = par['shock_led_pb']
+    nodo_sw = int(np.searchsorted(esc.cortes, par['plazo_swap'], side='left'))
+    h_mf = np.zeros(K)
+    h_mf[I_EXT] = cart['h_mf']
+    ext = np.zeros(K)
+    ext[I_EXT] = 1.0
+    D_fis, D_ind = cart['D_rfe_fis'], cart['D_rfe_ind']
+    Dc, rol_c, nod_c, uf_c = cart['cfi']['D'], cart['cfi']['rol'], cart['cfi']['nodo'], cart['cfi']['uf']
+    reg_mf, reg_fg = cart['regla'][:5], cart['regla'][5:]
+    lp = LPEscalera(10, esc.cat)
+    corr_q = cart['corr_q']
+    rep = lambda x: np.broadcast_to(np.asarray(x, float), (V, n) + np.shape(x)).copy()
+    Bm_nj, Bm_rp = rep(est['B_nj']), rep(est['B_rp'])
+    Bg_nj, Bg_rp = np.zeros((V, n, C, 2)), np.zeros((V, n, C, 2))
+    mf, fg = Cartera(V, n, 5, S), Cartera(V, n, 10, S)
+    mf.a[:] = cart['a0_mf']
+    mf.h[:] = cart['V0_mf'] / np.maximum(esc.Pu[:, None, :], 1e-12) * (esc.Pu[:, None, :] > 0)
+    mf.mtm[:], mf.dv[:] = cart['mtm0_mf'], cart['dv0_mf']
+    mf.g[:] = np.maximum(-mf.mtm, 0.0) * GAR
+    mf.cfi[:] = cart['cfi']['v0']
+    uf = np.full(n, demo['uf0'])
+    c_fwd = par['costo_fwd_uf_pb'] / 1e4
+    def rfl_uf(c_):
+        """RFL en UF en CLP (V, n, G): peldanios RFG UF y RFC UF y el CFI si su curva es UF."""
+        return (x_rfl(c_, esc) * np.isin(esc.rol, [0, 2])).sum(-1) + c_.cfi * uf_c
+    mf.fwd[:] = rfl_uf(mf) / uf[None, :, None]
+    tc = np.full(n, cart['tc0'])
+    r_prev = np.repeat(np.asarray(r_ini, float)[None], n, 0)
+    defecto = np.eye(5)[np.where(anios[0] - COH <= 35, 1, np.where(anios[0] - COH <= 55, 2, 3))]
+    def_rp = np.eye(5)[np.full(C, 3)]
+    D_mkt = esc.duracion_mercado()
+    s_uf = (lambda mv_: (mv_ * (esc.rol == 0)).sum(1) / (mv_ * (esc.cat == 0)).sum(1))(esc.mv())
+    nl = len(meses_lp)
+    J = int(esc.tr.max()) + 1
+    f32 = np.float32
+    out = {k: np.zeros(s, dtype=f32) for k, s in [
+        ('A_mf', (V, n, T + 1, 5)), ('A_fg', (V, n, T + 1, 10)), ('w_mf', (V, n, T, 5, K)),
+        ('r_mf', (V, n, T, 5)), ('r_fg', (V, n, T, 10)), ('rb_mf', (V, n, T, 5)), ('rb_fg', (V, n, T, 10)),
+        ('pcje', (n, T)), ('S', (V, n, T, 5, 5)), ('sw', (V, n, T, 5)),
+        ('flujo_mf', (V, n, T, K, 4)), ('flujo_fg', (V, n, T, K, 4)), ('nf_mf', (V, n, T, 5)), ('nf_fg', (V, n, T, 10)),
+        ('costo_mf', (V, n, T, 5)), ('costo_fg', (V, n, T, 5)), ('rot_mf', (V, n, T)), ('rot_fg', (V, n, T)),
+        ('desv_mf', (V, n, T, 5)), ('desv_fg', (V, n, T, 10)), ('cupon_mf', (V, n, T)), ('cupon_fg', (V, n, T)),
+        ('swap_mf', (V, n, T, 5, 2)), ('swap_fg', (V, n, T, 10, 2)), ('ndf_mf', (V, n, T)), ('ndf_fg', (V, n, T)),
+        ('cob_mf', (V, n, T)), ('cob_fg', (V, n, T)), ('dv_mf', (V, n, T + 1, 2)), ('dv_fg', (V, n, T + 1, 2)),
+        ('dvabs_mf', (V, n, T + 1, 2)), ('dvabs_fg', (V, n, T + 1, 2)), ('obj_mf', (V, n, T, 2)), ('obj_fg', (V, n, T, 2)),
+        ('mtm_mf', (V, n, T + 1, 2)), ('mtm_fg', (V, n, T + 1, 2)), ('gpost_mf', (V, n, T + 1, 2)), ('gpost_fg', (V, n, T + 1, 2)),
+        ('grec_mf', (V, n, T + 1, 2)), ('grec_fg', (V, n, T + 1, 2)), ('gar_mf', (V, n, T, 4)), ('gar_fg', (V, n, T, 4)),
+        ('venta_mf', (V, n, T, 3)), ('venta_fg', (V, n, T, 3)), ('cierre_mf', (V, n, T, 2)), ('cierre_fg', (V, n, T, 2)),
+        ('dur_mf', (V, n, T + 1, 5)), ('dur_fg', (V, n, T + 1, 10)), ('dur_mkt', (n, T + 1, 2)), ('mv_mkt', (n, T + 1, 3)),
+        ('emision', (n, T, 2)), ('fuera_mf', (V, n, T)), ('fuera_fg', (V, n, T)), ('liq_mf', (V, n, T)), ('liq_fg', (V, n, T)),
+        ('dvc_fg', (V, n, T + 1, 10, 3)), ('cfi_mf', (V, n, T + 1)), ('cfi_fg', (V, n, T + 1)),
+        ('fwd_mf', (V, n, T + 1)), ('fwd_fg', (V, n, T + 1)), ('pfwd_mf', (V, n, T)), ('pfwd_fg', (V, n, T)),
+        ('tc', (n, T + 1)), ('uf', (n, T + 1)), ('n_nj', (n, T + 1)), ('n_rp', (n, T + 1)),
+        ('ingresos', (n, T)), ('muertes', (n, T)), ('jubilados', (n, T)), ('aporte', (n, T)), ('pago_rp', (V, n, T)),
+        ('prima_rv', (V, n, T)), ('saldo_muerte', (V, n, T)), ('crp_out', (n, T)), ('cotizantes', (n, T)),
+        ('conversion', (V, n, K)), ('ten_mf_conv', (V, n, K)), ('ten_fg_conv', (V, n, K)), ('costo_conv', (V, n)),
+        ('lp_dur', (V, n, nl, 10)), ('lp_fuera', (V, n, nl, 10, 2)), ('lp_def', (V, n, nl, 10)), ('lp_A', (V, n, nl, 10)),
+        ('lp_led', (V, n, nl, 10)), ('lp_led_mf', (V, n, nl, 5)), ('part_fg', (V, n, nl, 3, 4)), ('part_mf', (V, n, nl, 3, 4)),
+        ('pt_mf', (V, n, T + 1, 3)), ('pt_fg', (V, n, T + 1, 3)), ('ptr_fg', (V, n, nl, 2, J)),
+        ('amort_mf', (V, n, T)), ('amort_fg', (V, n, T)), ('fnd_mf', (V, n, T)), ('fnd_fg', (V, n, T)),
+        ('rfl_mf', (V, n, T + 1)), ('rfl_fg', (V, n, T + 1))]}
+
+    def benchmark(m):
+        """Pesos, cobertura y duracion RFL del benchmark de MF (V, n, 5, ...) y FFGG (10, ...) para el mes m. El MF
+        cambia al benchmark FFGG de sus afiliados en su primer reportafoleo tras la conversion (m_b)."""
+        b_mf = (np.broadcast_to(cart['W_mf'], (V, n, 5, K)) if m < m_b
+                else rb.benchmark_mf((Bm_nj + Bm_rp).reshape((V * n,) + Bm_nj.shape[2:]), cart['W_q'][Qc[m]]).reshape(V, n, 5, K))
+        ql = q_lab[m]
+        H = cart['H_qm'][m][ql] * ext
+        H[:, I_RFE] = np.maximum(H[:, I_RFE], cart['Lmin_qm'][m][ql][:, None])
+        cen = corr_q[ql].mean(1)
+        Dbm_fg = np.where(np.isnan(cen)[None, :, None], D_mkt[:, None, :], np.nan_to_num(cen)[None, :, None])
+        return b_mf, cart['W_q'][ql], H, np.broadcast_to(D_mkt[:, None, :], (n, 5, 2)), Dbm_fg
+
+    def registrar(m):
+        out['A_mf'][:, :, m] = nav(mf, esc, tc)
+        out['A_fg'][:, :, m] = (nav(fg, esc, tc) if m >= m_conv else
+                                np.einsum('vnc,cl->vnl', (Bm_nj + Bm_rp).sum((-1, -2)), OH[m]))
+        for k_, c_ in [('mf', mf), ('fg', fg)]:
+            out[f'mtm_{k_}'][:, :, m] = c_.mtm.sum(2)
+            out[f'gpost_{k_}'][:, :, m] = c_.g.sum(2)
+            out[f'grec_{k_}'][:, :, m] = (np.maximum(c_.mtm, 0) * GAR).sum(2)
+            out[f'dv_{k_}'][:, :, m] = c_.dv.sum((2, 4))
+            out[f'dvabs_{k_}'][:, :, m] = np.abs(c_.dv.sum(-1)).sum(2)
+            out[f'dur_{k_}'][:, :, m] = duracion_rfl(c_, esc, Dc)
+            out[f'cfi_{k_}'][:, :, m] = c_.cfi.sum(-1)
+            out[f'fwd_{k_}'][:, :, m] = c_.fwd.sum(-1) * uf[None]
+        out['pt_mf'][:, :, m] = part_total(mf)
+        out['rfl_mf'][:, :, m] = valores(mf, esc)[..., I_RFL].sum((-1, -2))
+        out['rfl_fg'][:, :, m] = valores(fg, esc)[..., I_RFL].sum((-1, -2))
+        if m >= m_conv:
+            out['pt_fg'][:, :, m] = part_total(fg)
+        if m >= m_conv:
+            ql = q_lab[m]
+            x = x_rfl(fg, esc)
+            piso = np.nan_to_num(corr_q[ql, 0])
+            out['dvc_fg'][:, :, m] = np.stack([nav(fg, esc, tc) * cart['W_q'][ql][:, I_RFL].sum(-1)[None, None] * piso * 1e-4,
+                                               ((x * esc.D[None, :, None, :]).sum(-1) + fg.cfi * Dc) * 1e-4, fg.dv[..., 0, :].sum(-1)], -1)
+        out['uf'][:, m], out['tc'][:, m] = uf, tc
+        out['n_nj'][:, m], out['n_rp'][:, m] = pob.n_nj.sum((1, 2)), pob.n_rp.sum((1, 2))
+        out['dur_mkt'][:, m] = D_mkt
+        mv_ = esc.mv()
+        out['mv_mkt'][:, m] = np.stack([(mv_ * (esc.rol == r_)).sum(1) for r_ in range(3)], 1)
+
+    def part_total(c_):
+        """Participacion de la cartera (sin CFI) en el valor de mercado de la escalera: RFG, RFC y total (V, n, 3)."""
+        x, mv_ = x_rfl(c_, esc).sum(2), esc.mv()
+        return np.stack([(x * (esc.cat == c)).sum(-1) / np.maximum((mv_ * (esc.cat == c)).sum(-1), 1e-9)[None] for c in range(2)]
+                        + [x.sum(-1) / np.maximum(mv_.sum(-1), 1e-9)[None]], -1)
+
+    def part_tramo(c_):
+        """Participacion de la cartera en el stock por tipo (RFG, RFC) y tramo de plazo al vencimiento (V, n, 2, J)."""
+        x, mv_ = x_rfl(c_, esc).sum(2), esc.mv()
+        cel = esc.cat * J + esc.tr
+        num = np.stack([(x * (cel == j)).sum(-1) for j in range(2 * J)], -1)
+        den = np.stack([(mv_ * (cel == j)).sum(-1) for j in range(2 * J)], -1)
+        return (num / np.maximum(den, 1e-9)[None]).reshape(V, n, 2, J)
+
+    def participacion(c_):
+        """Participacion de la cartera en el stock de mercado por rol y nodo DV01 (V, n, 3, 4)."""
+        x, mv_ = x_rfl(c_, esc).sum(2), esc.mv()
+        cel = esc.rol[None] * 4 + esc.nod
+        num, den = np.zeros((V, n, 12)), np.zeros((n, 12))
+        for j in range(12):
+            msk = cel == j
+            num[..., j], den[:, j] = (x * msk[None]).sum(-1), (mv_ * msk).sum(-1)
+        return (num / np.maximum(den, 1e-9)[None]).reshape(V, n, 3, 4)
+
+    def reportafoleo(c_, k_, t, m, tgt, lim, Dbm, b, H, led):
+        """Reportafoleo por categoria con costo, RFL (LP en FFGG, prorrata en MF), costos y enganche de swaps. tgt (V, n, G, K)
+        o (G, K); lim = (lo, hi, G, g); Dbm (n, G, 2); b pesos del benchmark; H cobertura del benchmark."""
+        Gn = c_.a.shape[2]
+        c_.a[..., I_IIF] += c_.caja
+        c_.caja[:] = 0.0
+        v0 = valores(c_, esc)
+        Vt = v0.sum(-1)
+        w0 = v0 / np.maximum(Vt, 1e-12)[..., None]
+        t_ = np.broadcast_to(tgt, (V, n, Gn, K))
+        lo, hi, G_, g_ = lim
+        w1 = np.stack([rb.resolver(np.array(t_[v]), w0[v], cvec[v], gam, lo, hi, G_, g_[v]) for v in range(V)])
+        x0 = x_rfl(c_, esc)
+        nuevo = Vt[..., None] * w1
+        c_.a[..., AGR] = nuevo[..., AGR]
+        T_rfl = nuevo[..., I_RFL]
+        k_rfl = np.zeros((V, n, Gn))
+        if k_ == 'mf':
+            out['fuera_mf'][:, :, t] += sum(comprar(c_, esc, j, T_rfl[..., j] - v0[..., ik]) for j, ik in enumerate(I_RFL)).sum(-1)
+            k_rfl = (np.abs(valores(c_, esc)[..., I_RFL] - v0[..., I_RFL]) * cart['c'][I_RFL]).sum(-1)
+        else:
+            ql = q_lab[m]
+            lo_d, hi_d = corr_q[ql, 0], corr_q[ql, 1]
+            i_lp = meses_lp.index(m) if m in meses_lp else None
+            mv_ = esc.mv()
+            for v in range(V):
+                for p in range(n):
+                    Tv = np.maximum(T_rfl[v, p] - np.stack([np.zeros(Gn), c_.cfi[v, p]], -1), 0.0)
+                    D_ref = (Tv * Dbm[p]).sum(1) / np.maximum(Tv.sum(1), 1e-9)
+                    r_ = lp.resolver(x0[v, p], esc.D[p], mv_[p], Tv, lo_d, hi_d, D_ref, c_s[v])
+                    c_.h[v, p] = r_['x'] / np.maximum(esc.Pu[p], 1e-12) * (esc.Pu[p] > 0)
+                    c_.a[v, p, :, I_IIF] += r_['fuera'].sum(1)
+                    out['fuera_fg'][v, p, t] += r_['fuera'].sum()
+                    k_rfl[v, p] = (r_['transado'] * c_s[v]).sum(1)
+                    if i_lp is not None:
+                        out['lp_fuera'][v, p, i_lp], out['lp_def'][v, p, i_lp] = r_['fuera'], r_['deficit'] / np.maximum(Tv.sum(1), 1e-9)
+            if i_lp is not None:
+                out['lp_dur'][:, :, i_lp] = duracion_rfl(c_, esc, Dc)
+                out['lp_A'][:, :, i_lp] = Vt
+                out['part_fg'][:, :, i_lp] = participacion(c_)
+                out['ptr_fg'][:, :, i_lp] = part_tramo(c_)
+        v1 = valores(c_, esc)
+        k_agr = (np.abs(v1 - v0)[..., AGR] * cart['c'][AGR]).sum(-1)
+        cst = con[:, None, None] * (k_agr + k_rfl)
+        fac = 1 - cst / np.maximum(Vt, 1e-12)
+        c_.a, c_.h, c_.cfi = c_.a * fac[..., None], c_.h * fac[..., None], c_.cfi * fac
+        out[f'flujo_{k_}'][:, :, t, :, 2] += (v1 - v0).sum(2)
+        out[f'costo_{k_}'][:, :, t, 0] += cst.sum(-1)
+        out[f'rot_{k_}'][:, :, t] += 0.5 * (np.abs(v1 - v0)[..., AGR].sum(-1) + np.abs(x_rfl(c_, esc) / fac[..., None] - x0).sum(-1)).sum(-1)
+        # enganche por DV01 total por moneda
+        A_ = nav(c_, esc, tc)
+        v = valores(c_, esc)
+        x = x_rfl(c_, esc)
+        dfis_c = ((x * esc.D[None, :, None, :]).sum(-1) + c_.cfi * Dc) * 1e-4
+        dbm_c = A_ * (np.broadcast_to(b, (V, n, Gn, K))[..., I_RFL] * Dbm[None]).sum(-1) * 1e-4
+        tcb = tc[None, :, None]
+        dfis_u = (v[..., I_RFE] * D_fis).sum(-1) * 1e-4 / tcb
+        dbm_u = A_ * (np.broadcast_to(b, (V, n, Gn, K))[..., I_RFE] * D_ind).sum(-1) * 1e-4 / tcb
+        obj = np.stack([dbm_c - dfis_c, dbm_u - dfis_u], -1)
+        if led is not None:
+            cap = led[None, None] * A_ / shock
+            usd = np.sign(obj[..., 1]) * np.minimum(np.abs(obj[..., 1]) * tcb, cap)
+            obj = np.stack([np.sign(obj[..., 0]) * np.minimum(np.abs(obj[..., 0]), np.maximum(cap - np.abs(usd), 0)), usd / tcb], -1)
+            if m in meses_lp:
+                out['lp_led' if k_ == 'fg' else 'lp_led_mf'][:, :, meses_lp.index(m)] = (np.abs(obj[..., 0]) + np.abs(obj[..., 1]) * tcb) / np.maximum(cap, 1e-12)
+        tot = c_.dv.sum(-1)
+        f = cierre(tot, obj)
+        real = f * c_.mtm
+        c_.caja += real[..., 0] + np.maximum(real[..., 1], 0) * tc[None, :, None]
+        c_.mtm = c_.mtm - real
+        c_.g = np.maximum(-c_.mtm, 0.0) * GAR
+        c_.dv = c_.dv * (1 - f)[..., None]
+        nuevo_sw = obj - c_.dv.sum(-1)
+        c_.dv[..., nodo_sw] += nuevo_sw
+        k_sw = con[:, None, None] * ((f * np.abs(tot) + np.abs(nuevo_sw)) * c_sw * tcv(tc)).sum(-1)
+        c_.caja -= k_sw
+        out[f'cierre_{k_}'][:, :, t] += (real * tcv(tc)).sum(2)
+        out[f'costo_{k_}'][:, :, t, 3] += k_sw.sum(-1)
+        out[f'obj_{k_}'][:, :, t] = obj.sum(2)
+        c_.fwd = rfl_uf(c_) / uf[None, :, None]
+        return cst
+
+    registrar(0)
+    nav_mf = nav(mf, esc, tc)
+    nav_fg = np.zeros((V, n, 10))
+    for m in range(1, T + 1):
+        t = m - 1
+        Y, mes = anios[m], meses[m]
+        merc.paso(F[:, t])
+        fx = merc.fx
+        tc1 = tc * (1 + fx)
+        uf1 = uf * (1 + merc.uf)
+        act_fg = m > m_conv
+        b_mf, b_fg, H_fg, Dbm_mf, Dbm_fg = benchmark(m - 1)
+
+        # 1. demografia
+        d = pob.paso(m, Y, mes, merc.uf, uf1, rng)
+        f_nj, f_rp, f_j, aporte, crp_o, edad = d['f_nj'], d['f_rp'], d['f_j'], d['aporte'], d['crp_o'], d['edad']
+        a_rp = demo['a_rp'][edad]
+        mu_m = Bm_nj * f_nj[..., None] + Bm_rp * (f_rp * her)[..., None]
+        Bm_nj -= Bm_nj * f_nj[..., None]
+        Bm_rp -= Bm_rp * (f_rp * her)[..., None]
+        bj = Bm_nj * f_j[None, ..., None]
+        pr_m = par['pi_rv'] * bj
+        Bm_rp += bj - pr_m
+        Bm_nj -= bj
+        Bp = np.maximum(Bm_nj, 0.0)
+        tot = Bp.sum(-1, keepdims=True)
+        sh = np.where(tot > 1.0, Bp / np.maximum(tot, 1.0), defecto[None, None, :, None, :])
+        Bp = np.maximum(Bm_rp, 0.0)
+        tot = Bp.sum(-1, keepdims=True)
+        sh_rp = np.where(tot > 1.0, Bp / np.maximum(tot, 1.0), def_rp[None, None, :, None, :])
+        pago_m = demo['lam'] * Bm_rp / (12 * a_rp[..., None])
+        Bm_nj += aporte[..., None] * sh
+        Bm_rp += crp_o[..., None] * sh_rp - pago_m
+        nf_m = (aporte[..., None] * sh + crp_o[..., None] * sh_rp - pr_m - pago_m - mu_m).sum((2, 3))
+        if act_fg:
+            mu_g = Bg_nj * f_nj + Bg_rp * f_rp * her
+            Bg_nj -= Bg_nj * f_nj
+            Bg_rp -= Bg_rp * f_rp * her
+            bjg = Bg_nj * f_j
+            pr_g = par['pi_rv'] * bjg
+            Bg_rp += bjg - pr_g
+            Bg_nj -= bjg
+            pago_g = demo['lam'] * Bg_rp / (12 * a_rp)
+            Bg_nj += aporte
+            Bg_rp += crp_o - pago_g
+            nf_fg = np.einsum('vnc,cl->vnl', (aporte + crp_o - pr_g - pago_g - mu_g).sum(-1), OH[m - 1])
+            out['nf_fg'][:, :, t] = nf_fg
+
+        # 2. cambio de fondo (MF): pcje comun, condicionado en el MF con costo
+        pc = rt.muestrear_pcje(cop_p, r_prev, rng)
+        Bn, Br, S_, sw = rt.cambio_fondo(Bm_nj.reshape((V * n,) + Bm_nj.shape[2:]), Bm_rp.reshape((V * n,) + Bm_rp.shape[2:]), np.tile(pc, V))
+        Bm_nj, Bm_rp, S_, sw = Bn.reshape(Bm_nj.shape), Br.reshape(Bm_rp.shape), S_.reshape(V, n, 5, 5), sw.reshape(V, n, 5)
+
+        # 3. flujo neto prorrateado antes de los retornos
+        w_pre = valores(mf, esc)
+        w_pre = w_pre / np.maximum(w_pre.sum(-1), 1e-12)[..., None]
+        k_cf = con[:, None, None] * np.abs(sw) * (cvec[0] * w_pre).sum(-1)
+        caja0 = mf.caja.copy()
+        mf.caja[:] = 0.0
+        X = nf_m + sw - k_cf + caja0
+        dv_, fu_ = prorratear(mf, esc, X)
+        sh_sw = np.divide(sw, X, out=np.zeros_like(X), where=np.abs(X) > 1e-6)[..., None]
+        out['flujo_mf'][:, :, t, :, 0] = (dv_ * (1 - sh_sw)).sum(2)
+        out['flujo_mf'][:, :, t, :, 1] = (dv_ * sh_sw).sum(2)
+        out['fnd_mf'][:, :, t] = (dv_[..., I_RFL].sum(-1) * np.divide(nf_m, X, out=np.zeros_like(X), where=np.abs(X) > 1e-6)).sum(-1)
+        out['fuera_mf'][:, :, t] = fu_.sum(-1)
+        nav_pf_mf = nav_mf + nf_m + sw
+        if act_fg:
+            caja0 = fg.caja.copy()
+            fg.caja[:] = 0.0
+            dv_, fu_ = prorratear(fg, esc, nf_fg + caja0)
+            out['flujo_fg'][:, :, t, :, 0] = dv_.sum(2)
+            out['fnd_fg'][:, :, t] = (dv_[..., I_RFL].sum(-1) * np.divide(nf_fg, nf_fg + caja0, out=np.zeros_like(nf_fg), where=np.abs(nf_fg + caja0) > 1e-6)).sum(-1)
+            out['fuera_fg'][:, :, t] = fu_.sum(-1)
+            nav_pf_fg = nav_fg + nf_fg
+
+        # 4. NDF y benchmark
+        v_mf = valores(mf, esc)
+        cob_mf = (v_mf * h_mf).sum(-1)
+        R_bm = merc.categorias(np.broadcast_to(h_mf, (5, K)), 'ind')
+        R_bm[..., I_RFL] = merc.rfl_indice(Dbm_mf, s_uf)
+        out['rb_mf'][:, :, t] = (b_mf * R_bm[None]).sum(-1)
+        if act_fg:
+            cob_fg = (valores(fg, esc) * H_fg).sum(-1)
+            R_bg = merc.categorias(H_fg, 'ind')
+            R_bg[..., I_RFL] = merc.rfl_indice(Dbm_fg, s_uf)
+            out['rb_fg'][:, :, t] = (b_fg * R_bg)[None].sum(-1)
+
+        # 5. mercado: escalera, clases agregadas, cupones, NDF y swaps
+        f_u, fa_u = esc.mes(merc.Lp[:, :3], merc.dy[:, :3], uf1, mes - 1)
+        R = merc.categorias(0.0)[:, 0]
+        r_cfi = (1 - Dc * merc.dy[:, rol_c, nod_c] * 1e-4) * (uf1 / uf if uf_c else 1.0)
+        duf, uf_ant = uf1 - uf, uf
+        uf, tc = uf1, tc1
+        for k_, c_, cob_, reg_ in [('mf', mf, cob_mf, reg_mf)] + ([('fg', fg, cob_fg, reg_fg)] if act_fg else []):
+            c_.a = c_.a * (1 + R[None, :, None, :])
+            c_.cfi = c_.cfi * r_cfi[None, :, None]
+            cup = (c_.h * f_u[None, :, None, :]).sum(-1)
+            out[f'amort_{k_}'][:, :, t] = (c_.h * fa_u[None, :, None, :]).sum((-1, -2))
+            c_.caja += cup
+            p_ndf = rt.pnl_ndf(cob_, fx[None, :, None])
+            k_ndf = con[:, None, None] * cart['costo_ndf'] * cob_
+            c_.caja += p_ndf - k_ndf
+            p_fwd = -c_.fwd * duf[None, :, None]
+            k_fwd = con[:, None, None] * c_fwd * np.abs(c_.fwd) * uf_ant[None, :, None]
+            c_.caja += p_fwd - k_fwd
+            out[f'pfwd_{k_}'][:, :, t] = p_fwd.sum(-1)
+            out[f'costo_{k_}'][:, :, t, 4] = k_fwd.sum(-1)
+            v_ = valores(c_, esc)
+            pl, post, dev, lib, liq, spot, vend = swaps_mes(c_, esc, merc.dy[:, 3], merc.dy[:, 4], tc, dec, reg_)
+            v2 = valores(c_, esc)
+            out[f'flujo_{k_}'][:, :, t, :, 3] = (v2 - v_).sum(2)
+            out[f'cupon_{k_}'][:, :, t] = cup.sum(-1)
+            out[f'ndf_{k_}'][:, :, t], out[f'cob_{k_}'][:, :, t] = p_ndf.sum(-1), cob_.sum(-1) / tc
+            out[f'swap_{k_}'][:, :, t] = pl
+            out[f'gar_{k_}'][:, :, t] = np.stack([post.sum(-1), dev.sum(-1), lib.sum(-1), spot.sum(-1)], -1)
+            out[f'liq_{k_}'][:, :, t] = liq.sum(-1)
+            out[f'venta_{k_}'][:, :, t] = vend.sum(2)
+            out[f'costo_{k_}'][:, :, t, 1] = k_cf.sum(-1) if k_ == 'mf' else 0.0
+            out[f'costo_{k_}'][:, :, t, 2] = k_ndf.sum(-1)
+
+        # 6. diciembre: la escalera baja un peldanio, emisiones y revalorizacion exacta
+        if mes == 12:
+            dem = ((nav(fg, esc, tc)[0][..., None] * cart['W_q'][q_lab[m]][:, I_RFL][None]).sum(1) if act_fg
+                   else (nav(mf, esc, tc)[0][..., None] * cart['W_mf'][:, I_RFL][None]).sum(1))
+            (mf.h, fg.h), nuevo, emis = esc.diciembre(merc.L[:, :3], uf, rng, mf.h, fg.h, demanda=dem)
+            out['emision'][:, t] = emis
+            D_mkt = esc.duracion_mercado()
+            mv_ = esc.mv()
+            s_uf = (mv_ * (esc.rol == 0)).sum(1) / (mv_ * (esc.cat == 0)).sum(1)
+
+        # 7. retorno de los fondos sobre el patrimonio despues del flujo
+        nav1 = nav(mf, esc, tc)
+        r_mf = nav1 / np.maximum(nav_pf_mf, 1e-9) - 1
+        Bm_nj *= (1 + r_mf)[:, :, None, None, :]
+        Bm_rp *= (1 + r_mf)[:, :, None, None, :]
+        out['r_mf'][:, :, t], out['w_mf'][:, :, t] = r_mf, w_pre
+        if act_fg:
+            nav1g = nav(fg, esc, tc)
+            rg = nav1g / np.maximum(nav_pf_fg, 1e-9) - 1
+            Bg_nj *= (1 + rg[:, :, Ec[m - 1]])[..., None]
+            Bg_rp *= (1 + rg[:, :, Ec[m - 1]])[..., None]
+            out['r_fg'][:, :, t] = rg
+            # traslado en especie de las cohortes que cambian de etiqueta
+            if (Ec[m] != Ec[m - 1]).any():
+                Tm = np.einsum('vnc,ca,cb->vnab', (Bg_nj + Bg_rp).sum(-1), OH[m - 1], OH[m])
+                Pm = Tm / np.maximum(Tm.sum(-1, keepdims=True), 1e-12)
+                nuevo_fg = Cartera(V, n, 10, S)
+                trasladar(fg, Pm, nuevo_fg)
+                fg = nuevo_fg
+                liberar(fg, tc)
+
+        # 8. reportafoleo y enganche: MF en diciembre; FFGG en diciembre desde la conversion
+        if mes == 12:
+            b_mf, b_fg, H_fg, Dbm_mf, Dbm_fg = benchmark(m)
+            pre = nav(mf, esc, tc)
+            reportafoleo(mf, 'mf', t, m, b_mf, (cart['lo_mf'], cart['hi_mf'], cart['G_mf'], np.broadcast_to(cart['g_mf'], (V, n, 5, 3))),
+                         Dbm_mf, b_mf, h_mf, cart['led_mf'])
+            post_ = nav(mf, esc, tc)
+            Bm_nj *= (post_ / np.maximum(pre, 1e-9))[:, :, None, None, :]
+            Bm_rp *= (post_ / np.maximum(pre, 1e-9))[:, :, None, None, :]
+            if m in meses_lp:
+                out['part_mf'][:, :, meses_lp.index(m)] = participacion(mf)
+            if act_fg:
+                ql = q_lab[m]
+                pre = nav(fg, esc, tc)
+                reportafoleo(fg, 'fg', t, m, b_fg, (cart['lo_q'][ql], cart['hi_q'][ql], cart['G_q'], np.broadcast_to(cart['g_q'][ql], (V, n, 10, 1))),
+                             Dbm_fg, b_fg, H_fg, cart['led_q'][ql])
+                fac = nav(fg, esc, tc) / np.maximum(pre, 1e-9)
+                Bg_nj *= fac[:, :, Ec[m]][..., None]
+                Bg_rp *= fac[:, :, Ec[m]][..., None]
+
+        # 9. conversion al cierre de marzo de 2027 (cada variante FFGG nace de su variante MF)
+        if m == m_conv:
+            b_mf, b_fg, H_fg, Dbm_mf, Dbm_fg = benchmark(m)
+            B_lf = np.einsum('vncsf,cl->vnlf', Bm_nj + Bm_rp, OH[m])
+            Pc = np.moveaxis(B_lf / np.maximum(B_lf.sum(2, keepdims=True), 1e-12), 2, 3)
+            out['ten_mf_conv'] = valores(mf, esc).sum(2) + np.eye(K)[I_IIF] * mf.caja.sum(2)[..., None]
+            fg = Cartera(V, n, 10, S)
+            trasladar(mf, Pc, fg)
+            liberar(fg, tc)
+            pre = nav(fg, esc, tc)
+            ql = q_lab[m]
+            cst = reportafoleo(fg, 'fg', t, m, b_fg, (cart['lo_q'][ql], cart['hi_q'][ql], cart['G_q'], np.broadcast_to(cart['g_q'][ql], (V, n, 10, 1))),
+                               Dbm_fg, b_fg, H_fg, cart['led_q'][ql])
+            out['ten_fg_conv'] = valores(fg, esc).sum(2)
+            out['conversion'] = out['ten_fg_conv'] - out['ten_mf_conv']
+            out['costo_conv'] = cst.sum(-1)
+            fac = nav(fg, esc, tc) / np.maximum(pre, 1e-9)
+            Bg_nj = (Bm_nj + 0).sum(-1) * fac[:, :, Ec[m]][..., None]
+            Bg_rp = (Bm_rp + 0).sum(-1) * fac[:, :, Ec[m]][..., None]
+
+        # 10. desvio del objetivo y registro
+        vm = valores(mf, esc)
+        out['desv_mf'][:, :, t] = 0.5 * np.abs(vm / np.maximum(vm.sum(-1), 1e-12)[..., None] - benchmark(m)[0]).sum(-1)
+        if m >= m_conv:
+            vg = valores(fg, esc)
+            out['desv_fg'][:, :, t] = 0.5 * np.abs(vg / np.maximum(vg.sum(-1), 1e-12)[..., None] - cart['W_q'][q_lab[m]][None, None]).sum(-1)
+        out['pcje'][:, t], out['S'][:, :, t], out['sw'][:, :, t], out['nf_mf'][:, :, t] = pc, S_, sw, nf_m
+        for k, val in [('pago_rp', pago_m), ('prima_rv', pr_m), ('saldo_muerte', mu_m)]:
+            out[k][:, :, t] = val.sum((2, 3, 4))
+        for k, val in [('aporte', aporte.sum((1, 2))), ('crp_out', crp_o.sum((1, 2))), ('ingresos', d['ingresos']),
+                       ('muertes', d['muertes']), ('jubilados', d['jubilados']), ('cotizantes', d['cotizantes'])]:
+            out[k][:, t] = val
+        r_prev = r_mf[0][:, [0, 4]]
+        nav_mf = nav(mf, esc, tc)
+        nav_fg = nav(fg, esc, tc)
+        registrar(m)
+    out.update(Qc=Qc, Ec=Ec, q_lab=q_lab, meses_lp=np.array(meses_lp), rol_s=esc.rol, cat_s=esc.cat)
+    return out

@@ -1,0 +1,136 @@
+"""Simulacion de retornos: activos agregados por categoria, tasas por rol de curva y nodo, tipo de cambio, derivados
+(swaps y NDF) y cambio de fondo entre multifondos.
+
+Modulo propio (Claude). Librerias externas: numpy.
+
+Factores: copula t con marginales empiricas: RVN, IIF, RVEDEV, RVEEME, RFEIG, RFEHY, RFEEME, AA, variacion en pb de la
+curva de cada rol (rfg_uf, rfg_clp, rfc_uf, swap_clp, swap_usd) en los nodos 2, 5, 8 y 10, dolar y UF. Los niveles se
+acumulan en cada trayectoria: L_t = L_{t-1} + dy_t / 100.
+Retornos en CLP de las clases agregadas (la RFL va por la escalera de bonos, bonos.py):
+  RVN, IIF:   r del indice
+  RVE:        r + (1 - h) fx + r fx
+  RFE:        r_loc + (1 - h) fx + r_loc fx, con r_loc = r_indice - (D_fis - D_ind) dy^{usd}_{n(D_fis)} 1e-4
+  AA:         r + (1 - cob_aa)(fx + r fx)
+Indice RFL de duracion D (referencia del tracking error): por rol, r = (1 + y(D))^{1/12} - 1 - D dz + D (D + 1) dz^2 / 2,
+con dz = dy_{n(D)} 1e-4, y(D) la curva interpolada en D y n(D) el nodo DV01, mas la UF en los roles UF (r + pi + r pi);
+la RFG pondera rfg_uf y rfg_clp por su participacion en el stock.
+Derivados (P&L en CLP):
+  NDF:   sentido x r_tc x nominales x tc_{t-1} = -cobertura_CLP x fx           (sentido = -1: venta de US$)
+  swap:  sentido x dv01 x nominales x dy(pb) x tc = -sum_k DV01_k dy_k tc        (sentido = -1 siempre; k nodo DV01)
+Cambio de fondo: pcje_t | (r^A_{t-1}, r^E_{t-1}) de la copula condicional; prorrata afiliado / prorrata fondo.
+"""
+import numpy as np
+
+from normativa import CATEGORIAS, RVE, RFE
+from copulas import simular_t, condicional_t
+from bonos import interpolar
+
+K = len(CATEGORIAS)
+IX = {c: i for i, c in enumerate(CATEGORIAS)}
+
+
+def simular_factores(cop, n, T, rng):
+    """(n, T, d) retornos mensuales de los factores."""
+    return simular_t(cop, n * T, rng).reshape(n, T, -1)
+
+
+def a_clp(r, fx, h):
+    """Retorno en CLP de un activo en US$ con proporcion h cubierta con NDF: r + (1 - h) fx + r fx."""
+    return r + (1 - h) * fx + r * fx
+
+
+class Mercado:
+    """Traduce un mes de factores a retornos de las clases agregadas, variaciones de tasa por rol y nodo, y lleva los
+    niveles L (n, roles, nodos) de cada trayectoria."""
+
+    def __init__(self, fac, curvas_rol, nodos, cortes, L0, cob_aa, D_rfe_fis, D_rfe_ind):
+        """curvas_rol: id_curva simulada de cada rol en el orden rfg_uf, rfg_clp, rfc_uf, swap_clp, swap_usd.
+        cortes: limites de duracion de los nodos (3,). D_rfe_fis, D_rfe_ind: duracion fisica y del indice de la RFE (3,)."""
+        self.fi = {c: i for i, c in enumerate(fac)}
+        self.ic = np.array([[self.fi[f'{c}|{k:g}'] for k in nodos] for c in curvas_rol])
+        self.plazos = np.asarray(nodos, float)
+        self.cortes, self.L0, self.cob_aa = np.asarray(cortes), np.asarray(L0, float), cob_aa
+        self.D_fis, self.D_ind = np.asarray(D_rfe_fis, float), np.asarray(D_rfe_ind, float)
+        self.n_fis = np.searchsorted(self.cortes, self.D_fis, side='right')
+
+    def reiniciar(self, n):
+        self.L = np.repeat(self.L0[None], n, 0)
+
+    def paso(self, f):
+        self.f = f
+        self.fx, self.uf = f[:, self.fi['fx']], f[:, self.fi['uf']]
+        self.dy = f[:, self.ic]
+        self.Lp = self.L
+        self.L = self.Lp + self.dy / 100
+
+    def categorias(self, h, rfe='fis'):
+        """Retornos en CLP (n, G, K) de las clases agregadas para G carteras con cobertura h sobre RVE y RFE
+        (escalar, (G, K) o (n, G, K)); RFG y RFC quedan en 0. rfe = 'fis' ajusta la RFE por su duracion fisica;
+        'ind' usa el indice. La cartera fisica usa h = 0: la cobertura se liquida aparte en el P&L de los NDF."""
+        f = self.f
+        n = f.shape[0]
+        h = np.broadcast_to(h, (n,) + np.shape(h)[-2:]) if np.ndim(h) >= 2 else np.broadcast_to(h, (n, 1, K))
+        G = h.shape[1]
+        R = np.zeros((n, G, K))
+        R[..., IX['RVN']] = f[:, self.fi['RVN']][:, None]
+        R[..., IX['IIF']] = f[:, self.fi['IIF']][:, None]
+        for j, c in enumerate(RFE):
+            r = f[:, self.fi[c]] - (rfe == 'fis') * (self.D_fis[j] - self.D_ind[j]) * self.dy[:, 4, self.n_fis[j]] * 1e-4
+            R[..., IX[c]] = a_clp(r[:, None], self.fx[:, None], h[..., IX[c]])
+        for c in RVE:
+            R[..., IX[c]] = a_clp(f[:, self.fi[c]][:, None], self.fx[:, None], h[..., IX[c]])
+        r_aa = f[:, self.fi['AA']]
+        R[..., IX['AA']] = (r_aa + (1 - self.cob_aa) * (self.fx + r_aa * self.fx))[:, None]
+        return R
+
+    def rfl_indice(self, D, s_uf):
+        """Retorno en CLP (n, G, 2) de indices RFG y RFC de duracion D (..., G, 2) en anios; s_uf (n,) participacion
+        UF de la RFG."""
+        n = self.f.shape[0]
+        D = np.broadcast_to(D, (n,) + np.shape(D)[-2:])
+        k = np.searchsorted(self.cortes, D, side='right')
+        i = np.arange(n)[:, None]
+        out = np.zeros(D.shape)
+        for c, roles in [(0, [(0, True), (1, False)]), (1, [(2, True)])]:
+            kk, D_ = k[..., c], D[..., c]
+            acc = np.zeros(kk.shape)
+            for rol_, uf_ in roles:
+                dz = self.dy[i, rol_, kk] * 1e-4
+                r_ = (1 + interpolar(self.Lp[:, None, rol_, :], D_, self.plazos) / 100) ** (1 / 12) - 1 - D_ * dz + 0.5 * D_ * (D_ + 1) * dz ** 2
+                r_ = r_ + self.uf[:, None] * (1 + r_) if uf_ else r_
+                wgt = (s_uf[:, None] if rol_ == 0 else 1 - s_uf[:, None]) if c == 0 else 1.0
+                acc = acc + wgt * r_
+            out[..., c] = acc
+        return out
+
+
+def pnl_ndf(cob_clp, fx):
+    """P&L del libro NDF en CLP: sentido x r_tc x nominales x tc_{t-1} = -cobertura_CLP x fx (ejes alineados)."""
+    return -cob_clp * fx
+
+
+def pnl_swap(dv01, dy):
+    """P&L de swaps en su moneda: sentido x dv01 x nominales x dy = -sum_k DV01_k dy_k. dv01 (..., nodos) en la
+    moneda por pb; dy (..., nodos) en pb."""
+    return -(dv01 * dy).sum(-1)
+
+
+def muestrear_pcje(cop_p, r_prev, rng):
+    """pcje_t (%) condicional en (r^A_{t-1}, r^E_{t-1})."""
+    return condicional_t(cop_p, [1, 2], r_prev, rng)[:, 0]
+
+
+def cambio_fondo(B_nj, B_rp, pcje):
+    """Cambio de fondo con prorrata afiliado (cada saldo de origen mueve |pcje|%) y prorrata fondo (destinos segun
+    su AUM). pcje > 0: D, E -> A, B, C; pcje < 0: A, B, C -> D, E. Devuelve saldos nuevos, rutas S (n, 5, 5) y
+    traspaso neto por fondo sw (n, 5)."""
+    A_f = (B_nj + B_rp).sum((1, 2))
+    o = np.where(pcje[:, None] > 0, np.array([0, 0, 0, 1, 1.0])[None], np.array([1, 1, 1, 0, 0.0])[None])
+    sd = A_f * (1 - o)
+    sd = sd / sd.sum(1, keepdims=True)
+    k = (np.abs(pcje / 100)[:, None] * o)[:, None, None, :]
+    o_nj, o_rp = B_nj * k, B_rp * k
+    B_nj = B_nj - o_nj + o_nj.sum(-1, keepdims=True) * sd[:, None, None, :]
+    B_rp = B_rp - o_rp + o_rp.sum(-1, keepdims=True) * sd[:, None, None, :]
+    S = (o_nj + o_rp).sum((1, 2))[:, :, None] * sd[:, None, :]
+    return B_nj, B_rp, S, S.sum(1) - S.sum(2)

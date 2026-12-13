@@ -1,0 +1,346 @@
+"""Renta fija local (RFG y RFC) por escalera de vencimientos, motor aleatorio de emisiones y precio por DV01.
+
+Modulo propio (Claude). Librerias externas: numpy, pandas.
+
+Escalera: los bonos se agrupan por rol de curva (rfg_uf, rfg_clp, rfc_uf) y anio de vencimiento k = 1..K (peldanio
+k = vence en el anio base + k - 1). Cada peldanio tiene nominal de mercado N, cronograma de flujos por unidad de
+nominal C (mensual desde enero del anio base, ponderado por nominal) y precio P por unidad de nominal. Las unidades de
+nominal son UF en los roles UF y CLP en los roles en pesos.
+
+Precio: cada mes P_t = P_{t-1}[(1 + y)^{1/12} - D dz + Cx dz^2 / 2] - f_t con dz = (dy + rd) 1e-4: dy es la
+variacion del nodo DV01 del peldanio (2y si D < 2, 5y si D < 5, 8y si D < 8, 10y el resto), y la tasa de su curva
+interpolada linealmente entre nodos en D, f_t el flujo del mes y rd el deslizamiento por la curva entre D y la
+duracion siguiente D_t = (D - 1/12) P_{t-1} / (P_{t-1} - f_t); Cx es la convexidad del ultimo diciembre, escalada por
+(D_t / D)^2. Cada diciembre la escalera baja un peldanio, entran las emisiones y cada peldanio se revaloriza
+exacto: P = sum_j f_j (1 + y)^{-t_j} y D = sum_j t_j f_j (1 + y)^{-t_j - 1} / P.
+
+Emisiones: el monto historico de cada tipo de activo (RFG, RFC) y tramo de plazo al vencimiento (los de los indices)
+es el aumento del stock total del tramo en el anio, en UF. Se proyecta por tipo y tramo como una tendencia que crece a
+g mas un desvio AR(1) del log: E_t = E_0 (1 + g)^t exp(d_t), d_t = b d_{t-1} + e_t, con b el coeficiente estimado y e
+remuestreado (el vector de un anio) de los residuos del AR(1). Dentro de cada tipo y tramo, el
+monto se reparte a prorrata de los bonos emitidos en un anio sorteado de la muestra (aumentos del stock por
+nemotecnico), con su tabla de desarrollo corrida los anios que separan su emision del anio simulado; si ese anio no
+emitio en el tramo, se usa la composicion de toda la muestra.
+"""
+import numpy as np
+import pandas as pd
+
+ROLES = ['rfg_uf', 'rfg_clp', 'rfc_uf']
+CAT_ROL = ['RFG', 'RFG', 'RFC']
+
+
+def vencimientos(des):
+    """Fecha de vencimiento de cada nemotecnico: su ultimo flujo en desarrollo."""
+    return des.assign(fecha_flujo=lambda df_: pd.to_datetime(df_['fecha_flujo'])).groupby('nemotecnico')['fecha_flujo'].max().rename('fecha_vencimiento')
+
+
+def clasificar(nems, act, mapa, prefijos, des):
+    """Categoria, id_curva, rol, moneda de valorizacion, moneda del nominal y vencimiento de cada nemotecnico: desde
+    activos si esta, si no por el prefijo mas largo de prefijos_nemo; el vencimiento es el ultimo flujo de desarrollo."""
+    a = act.dropna(subset=['id_curva']).drop_duplicates('nemotecnico').set_index('nemotecnico')[['categoria', 'id_curva']]
+    pref = (prefijos.assign(prefijo=lambda df_: df_['prefijo'].fillna('').astype(str))
+            .assign(largo=lambda df_: df_['prefijo'].str.len()).sort_values('largo', ascending=False))
+    cls = []
+    for nem in nems:
+        if nem in a.index:
+            cls.append(tuple(a.loc[nem]))
+        else:
+            r = pref[[nem.startswith(p_) for p_ in pref['prefijo']]].iloc[0]
+            cls.append((r['categoria'], r['id_curva']))
+    return (pd.DataFrame({'nemotecnico': list(nems), 'categoria': [c[0] for c in cls], 'id_curva': [c[1] for c in cls]})
+            .merge(mapa[['id_curva', 'rol', 'moneda', 'moneda_nominal']], on='id_curva')
+            .join(vencimientos(des), on='nemotecnico'))
+
+
+def emitidos(stk, cls, uf_m, anios):
+    """Bonos emitidos por anio s: aumento del stock por nemotecnico entre diciembre de s - 1 y diciembre de s, en UF
+    (nominal en pesos / UF de diciembre de s)."""
+    h = (stk.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).loc[lambda df_: df_['fecha'].dt.month == 12]
+         .assign(s=lambda df_: df_['fecha'].dt.year).pivot_table(index='s', columns='nemotecnico', values='stock', aggfunc='sum')
+         .reindex([anios[0] - 1] + list(anios)).fillna(0.0))
+    d = (h.diff().iloc[1:].clip(lower=0).stack().rename('dnom').reset_index().query('dnom > 0')
+         .merge(cls, on='nemotecnico'))
+    ufd = uf_en([pd.Timestamp(s_, 12, 31) for s_ in d['s']], uf_m)
+    return d.assign(real=lambda df_: np.where(df_['moneda_nominal'] == 'UF', df_['dnom'], df_['dnom'] / ufd))
+
+
+def tramo_peldanio(tramos, K):
+    """Tramo de cada peldanio (S,) por tipo de activo y plazo al vencimiento a la emision k = 1..K (anios)."""
+    t = np.zeros(len(ROLES) * K, int)
+    for r_, rol in enumerate(ROLES):
+        q = tramos.query('tipo_activo == @CAT_ROL[@r_]').sort_values('tramo')
+        for k in range(1, K + 1):
+            t[r_ * K + k - 1] = int(q[(q['plazo_desde'] <= k) & (k < q['plazo_hasta'])]['tramo'].iloc[0]) - 1
+    return t
+
+
+def uf_en(fechas, uf_m):
+    """UF del ultimo fin de mes anterior o igual a cada fecha."""
+    ix = np.maximum(uf_m.index.searchsorted(pd.DatetimeIndex(fechas), side='right') - 1, 0)
+    return uf_m.to_numpy()[ix]
+
+
+def cronogramas(des, nems, anio0, M, cols=('pcje_cupon', 'pcje_vencimiento')):
+    """Flujos por unidad de nominal original (suma de cols: cupon y vencimiento por defecto) por mes desde enero de
+    anio0: (len(nems), M)."""
+    fila = {n_: i for i, n_ in enumerate(nems)}
+    d = (des.assign(fecha_flujo=lambda df_: pd.to_datetime(df_['fecha_flujo']))
+         .loc[lambda df_: df_['nemotecnico'].isin(fila)]
+         .assign(j=lambda df_: (df_['fecha_flujo'].dt.year - anio0) * 12 + df_['fecha_flujo'].dt.month - 1)
+         .loc[lambda df_: (df_['j'] >= 0) & (df_['j'] < M)])
+    X = np.zeros((len(nems), M))
+    np.add.at(X, (d['nemotecnico'].map(fila).to_numpy(), d['j'].to_numpy()), d[list(cols)].sum(axis=1).to_numpy() / 100)
+    return X
+
+
+def escalera_t0(cls, des, stk, act, uf_m, t0, K):
+    """Escalera al t0 desde el stock en circulacion al t0 (hoja stock en la fecha t0, nominal de cada bono): nominal de
+    mercado N (S,), cronograma por unidad C (S, 12K) desde enero del anio de t0 (sin los flujos ya pagados), su parte de
+    capital (pcje_vencimiento) Ca (S, 12K) y valor de
+    cada fondo por peldanio (5, S) desde activos. Rol y vencimiento salen de clasificar. En los roles UF el nominal en
+    pesos se pasa a UF con la UF del t0. El cronograma por unidad de nominal original se divide por el saldo vigente
+    (1 - amortizacion pagada) para expresarlo por unidad de stock en circulacion."""
+    M = 12 * K
+    uf0 = uf_en([t0], uf_m)[0]
+    vig = (stk.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).loc[lambda df_: df_['fecha'] == t0, ['nemotecnico', 'stock']]
+           .merge(cls[['nemotecnico', 'rol', 'moneda_nominal', 'fecha_vencimiento']], on='nemotecnico')
+           .loc[lambda df_: df_['fecha_vencimiento'] > t0]
+           .assign(nom=lambda df_: df_['stock'] * np.where(df_['rol'].str.endswith('uf') & (df_['moneda_nominal'] == 'CLP'), 1 / uf0, 1.0)
+                   * np.where(~df_['rol'].str.endswith('uf') & (df_['moneda_nominal'] == 'UF'), uf0, 1.0))
+           .reset_index(drop=True))
+    k = np.clip(vig['fecha_vencimiento'].dt.year.to_numpy() - t0.year + 1, 1, K)
+    slot = np.array([ROLES.index(r_) for r_ in vig['rol']]) * K + k - 1
+    nom = vig['nom'].to_numpy()
+    X = cronogramas(des, list(vig['nemotecnico']), t0.year, M)
+    Xa = cronogramas(des, list(vig['nemotecnico']), t0.year, M, ['pcje_vencimiento'])
+    X[:, :t0.month], Xa[:, :t0.month] = 0.0, 0.0
+    pag = (des.assign(fecha_flujo=lambda df_: pd.to_datetime(df_['fecha_flujo'])).loc[lambda df_: df_['fecha_flujo'] <= t0]
+           .groupby('nemotecnico')['pcje_vencimiento'].sum().reindex(vig['nemotecnico']).fillna(0.0).to_numpy() / 100)
+    X, Xa = X / np.maximum(1 - pag, 1e-6)[:, None], Xa / np.maximum(1 - pag, 1e-6)[:, None]
+    S = len(ROLES) * K
+    N = np.bincount(slot, weights=nom, minlength=S)
+    C = np.zeros((S, M))
+    np.add.at(C, slot, nom[:, None] * X)
+    C = C / np.maximum(N, 1e-12)[:, None]
+    Ca = np.zeros((S, M))
+    np.add.at(Ca, slot, nom[:, None] * Xa)
+    Ca = Ca / np.maximum(N, 1e-12)[:, None]
+    m = dict(zip(vig['nemotecnico'], slot))
+    rf = act.dropna(subset=['id_curva']).assign(slot=lambda df_: df_['nemotecnico'].map(m))
+    V = np.zeros((5, S))
+    np.add.at(V, (rf['fondo'].map({f_: i for i, f_ in enumerate('ABCDE')}).to_numpy(), rf['slot'].astype(int).to_numpy()), rf['aum'].to_numpy())
+    return N, C, Ca, V
+
+
+def perfiles_emision(emi, des, tr, anios, K):
+    """Por anio s de la muestra: participacion real por peldanio ns (nA, S), que suma 1 dentro de cada tipo de activo
+    y tramo (tr, (S,)), cronograma por unidad de nominal ps (nA, S, 12K) y su parte de capital pa, con los flujos corridos a un bono emitido en
+    diciembre del anio simulado: j = (anio(flujo) - s - 1) 12 + mes - 1 y peldanio k = anio(vencimiento) - s. Si el
+    anio s no emitio en un tipo y tramo, ese grupo toma la composicion de toda la muestra."""
+    M, S = 12 * K, len(ROLES) * K
+    cat = np.array([0 if CAT_ROL[r_] == 'RFG' else 1 for r_ in np.repeat(np.arange(len(ROLES)), K)])
+    grp = cat * (tr.max() + 1) + tr
+    R, F, Fa = np.zeros((len(anios), S)), np.zeros((len(anios), S, M)), np.zeros((len(anios), S, M))
+    for i, s in enumerate(anios):
+        g = emi[emi['s'] == s].groupby(['nemotecnico', 'rol', 'fecha_vencimiento'], as_index=False)['real'].sum()
+        k = g['fecha_vencimiento'].dt.year.to_numpy() - s
+        g, k = g[(k >= 1) & (k <= K)].reset_index(drop=True), k[(k >= 1) & (k <= K)]
+        slot = np.array([ROLES.index(r_) for r_ in g['rol']], int) * K + k - 1
+        X = cronogramas(des, list(g['nemotecnico']), s + 1, M)
+        Xa = cronogramas(des, list(g['nemotecnico']), s + 1, M, ['pcje_vencimiento'])
+        np.add.at(R[i], slot, g['real'].to_numpy())
+        np.add.at(F[i], slot, g['real'].to_numpy()[:, None] * X)
+        np.add.at(Fa[i], slot, g['real'].to_numpy()[:, None] * Xa)
+    tot = lambda r_: np.bincount(grp, r_, minlength=grp.max() + 1)[grp]
+    R0, F0, Fa0 = R.sum(0), F.sum(0), Fa.sum(0)
+    ns, ps, pa = np.zeros((len(anios), S)), np.zeros((len(anios), S, M), np.float32), np.zeros((len(anios), S, M), np.float32)
+    for i in range(len(anios)):
+        usa = tot(R[i]) > 0
+        Ri, Fi, Fai = np.where(usa, R[i], R0), np.where(usa[:, None], F[i], F0), np.where(usa[:, None], Fa[i], Fa0)
+        ns[i] = Ri / np.maximum(tot(Ri), 1e-12)
+        ps[i] = Fi / np.maximum(Ri, 1e-12)[:, None]
+        pa[i] = Fai / np.maximum(Ri, 1e-12)[:, None]
+    return ns, ps, pa
+
+
+def ar1_emision(stt, fxm, anios, J):
+    """Monto real emitido por anio, tipo de activo (RFG, RFC) y tramo: aumento del stock total del tramo en UF
+    (stock en US$ Mill. x 1e6 x dolar / UF de cada diciembre), acotado a >= 0. AR(1) del log por tipo y tramo,
+    x_s = a + b x_{s-1} + e, en los anios con monto > 0. Devuelve el monto (nA, 2, J), los residuos centrados
+    (nA - 1, 2, J) con 0 donde no hay monto, los coeficientes (2, J, 2) y el monto inicial E0 (2, J) = promedio de
+    los ultimos tres anios."""
+    h = (stt.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).loc[lambda df_: df_['fecha'].dt.month == 12]
+         .assign(s=lambda df_: df_['fecha'].dt.year,
+                 uf_=lambda df_: df_['stock'] * 1e6 * fxm['USD'].reindex(df_['fecha'] + pd.offsets.MonthEnd(0)).to_numpy()
+                 / fxm['UF'].reindex(df_['fecha'] + pd.offsets.MonthEnd(0)).to_numpy())
+         .pivot_table(index='s', columns=['tipo_activo', 'tramo'], values='uf_', aggfunc='sum')
+         .reindex([anios[0] - 1] + list(anios)).fillna(0.0))
+    tot = np.stack([h[c_].reindex(columns=range(1, J + 1), fill_value=0.0).diff().iloc[1:].clip(lower=0).to_numpy() for c_ in ['RFG', 'RFC']], 1)
+    x = np.log(np.where(tot > 0, tot, np.nan))
+    beta, res = np.zeros((2, J, 2)), np.zeros((len(anios) - 1, 2, J))
+    for c in range(2):
+        for j in range(J):
+            ok = np.isfinite(x[:-1, c, j]) & np.isfinite(x[1:, c, j])
+            Xr = np.column_stack([np.ones(ok.sum()), x[:-1, c, j][ok]])
+            beta[c, j] = np.linalg.lstsq(Xr, x[1:, c, j][ok], rcond=None)[0]
+            res[ok, c, j] = x[1:, c, j][ok] - Xr @ beta[c, j]
+            res[ok, c, j] -= res[ok, c, j].mean()
+    return tot, res, beta, tot[-3:].mean(0)
+
+
+def nodo(D, cortes):
+    """Indice del nodo DV01 de cada duracion: 0 si D < cortes[0], 1 si D < cortes[1], ..."""
+    return np.searchsorted(np.asarray(cortes), D, side='right')
+
+
+def precio(C, y, mo, bloque=100):
+    """Precio por unidad de nominal, duracion modificada y convexidad de cronogramas C (n, S, M) con tasa plana y (n, S)
+    en %, a fin del mes mo del anio base (mo = -1: inicio del anio): flujos j > mo descontados a t = (j - mo)/12 anios.
+    D = sum t f (1+y)^{-t-1} / P y Cx = sum t (t+1) f (1+y)^{-t-2} / P."""
+    M = C.shape[-1]
+    j = np.arange(M)
+    t = np.where(j > mo, (j - mo) / 12, 0.0).astype(np.float32)
+    P, D, Cx = np.zeros(C.shape[:2]), np.zeros(C.shape[:2]), np.zeros(C.shape[:2])
+    for i in range(0, C.shape[0], bloque):
+        cf = np.where(j > mo, C[i:i + bloque], 0.0).astype(np.float32)
+        df = (1 + y[i:i + bloque, :, None].astype(np.float32) / 100) ** -t
+        P[i:i + bloque] = (cf * df).sum(-1)
+        Pm = np.maximum(P[i:i + bloque], 1e-12)
+        D[i:i + bloque] = (cf * df * t).sum(-1) / (1 + y[i:i + bloque] / 100) / Pm
+        Cx[i:i + bloque] = (cf * df * t * (t + 1)).sum(-1) / (1 + y[i:i + bloque] / 100) ** 2 / Pm
+    return P, D, Cx
+
+
+def interpolar(Lr, D, plazos):
+    """Nivel de una curva en D por interpolacion lineal entre nodos (plano fuera del rango). Lr (..., nodos); D (...)."""
+    p = np.asarray(plazos, float)
+    j = np.clip(np.searchsorted(p, D), 1, len(p) - 1)
+    w = np.clip((D - p[j - 1]) / (p[j] - p[j - 1]), 0.0, 1.0)
+    return np.take_along_axis(Lr, (j - 1)[..., None], -1)[..., 0] * (1 - w) + np.take_along_axis(Lr, j[..., None], -1)[..., 0] * w
+
+
+def tasa(L, D, plazos, K):
+    """Tasa (%) de cada peldanio: su curva (rol) interpolada en su duracion. L (n, roles, nodos); D (n, S)."""
+    rol = np.repeat(np.arange(len(ROLES)), K)
+    return interpolar(L[:, rol, :], D, plazos)
+
+
+def revalorizar(C, L, plazos, K, mo, D0):
+    """Precio, duracion, tasa y convexidad exactos de la escalera con su curva interpolada en la duracion (dos pasadas)."""
+    y = tasa(L, D0, plazos, K)
+    P, D, Cx = precio(C, y, mo)
+    y = tasa(L, D, plazos, K)
+    P, D, Cx = precio(C, y, mo)
+    return P, D, y, Cx
+
+
+def envejecer(C, K, *por_peldanio):
+    """Corre la escalera un anio: el peldanio k pasa a k - 1 (el k = 1 ya vencio) y el cronograma 12 meses. C (n, S, M);
+    por_peldanio: arreglos (..., S) que se corren igual."""
+    R = len(ROLES)
+    Cn = np.zeros_like(C)
+    Cr, Cnr = C.reshape(C.shape[0], R, K, -1), Cn.reshape(C.shape[0], R, K, -1)
+    Cnr[:, :, :-1, :-12] = Cr[:, :, 1:, 12:]
+    otros = []
+    for x in por_peldanio:
+        xr = x.reshape(x.shape[:-1] + (R, K))
+        xn = np.zeros_like(xr)
+        xn[..., :-1] = xr[..., 1:]
+        otros.append(xn.reshape(x.shape))
+    return (Cn, *otros)
+
+
+def emitir(N, C, nuevo, ps_s):
+    """Agrega emisiones a la escalera: nominal nuevo (n, S) con cronograma por unidad ps_s (n, S, M)."""
+    Nn = N + nuevo
+    C = (N[..., None] * C + nuevo[..., None] * ps_s) / np.maximum(Nn, 1e-12)[..., None]
+    return Nn, C.astype(np.float32)
+
+
+class Escalera:
+    """Escalera de mercado por trayectoria: nominal N (n, S), cronograma C (n, S, 12K) desde enero del anio base,
+    precio P, duracion D y tasa y (n, S), y el valor en CLP de una unidad de nominal Pu = P u (u = UF en los roles UF).
+    Lleva el monto real emitido el ultimo anio por tipo de activo y tramo E (n, 2, J) para el motor de emisiones."""
+
+    def __init__(self, N, C, Ca, L0, uf0, plazos, cortes, K, n, ns, ps, pa, res, E0, g, tr, b, theta=None):
+        S = len(N)
+        self.K, self.plazos, self.cortes, self.ns, self.ps, self.pa, self.res, self.g = K, np.asarray(plazos, float), np.asarray(cortes), ns, ps, pa, res, g
+        self.rol = np.repeat(np.arange(len(ROLES)), K)
+        self.cat = np.array([0 if CAT_ROL[r_] == 'RFG' else 1 for r_ in self.rol])
+        self.es_uf = np.array([ROLES[r_].endswith('uf') for r_ in self.rol])
+        self.tr = np.asarray(tr)
+        self.b = np.clip(np.asarray(b, float), -0.9, 0.9)
+        self.E0, self.t, self.dv = np.asarray(E0, float), 0, np.zeros((n,) + np.shape(E0))
+        self.theta = None if theta is None else np.asarray(theta, float)
+        self.N = np.repeat(N[None], n, 0)
+        self.C = np.repeat(C[None].astype(np.float32), n, 0)
+        self.Ca = np.repeat(Ca[None].astype(np.float32), n, 0)
+        self.E = np.repeat(np.asarray(E0, float)[None], n, 0)
+        self.D = np.full((n, S), 5.0)
+        self.P, self.D, self.y, self.Cx = revalorizar(self.C, np.repeat(L0[None], n, 0), self.plazos, K, 10, self.D)
+        self.u = np.where(self.es_uf, uf0, 1.0) * np.ones((n, 1))
+        self.nod = nodo(self.D, self.cortes)
+
+    @property
+    def Pu(self):
+        return self.P * self.u
+
+    def mv(self):
+        """Valor de mercado del stock por peldanio (n, S), CLP."""
+        return self.N * self.Pu
+
+    def duracion_mercado(self):
+        """Duracion del stock por categoria (n, 2)."""
+        mv = self.mv()
+        return np.stack([(mv * self.D * (self.cat == c)).sum(1) / np.maximum((mv * (self.cat == c)).sum(1), 1e-12) for c in range(2)], 1)
+
+    def mes(self, L_ant, dy, uf, mo):
+        """Un mes: P = P [(1 + y)^{1/12} - D dz + Cx dz^2 / 2] - f, con dz = (dy + rd) 1e-4, y la curva interpolada en
+        D, dy la variacion del nodo DV01 del peldanio y rd el deslizamiento por la curva entre D y la duracion del mes
+        siguiente, (D - 1/12) P / (P - f), que recoge el salto tras el pago del flujo (acotada a K anios); un peldanio cuyo
+        saldo tras el pago es menor que 1e-4 de su precio se da por vencido (P = D = 0); u a la UF nueva. L_ant (n, roles, nodos) tasas al inicio del mes, dy (n, roles, nodos) en pb. Devuelve el flujo del
+        mes por unidad de nominal en CLP (n, S) y su parte de capital (vencimiento y amortizaciones) (n, S)."""
+        i = np.arange(self.P.shape[0])[:, None]
+        dy_s = dy[i, self.rol[None], self.nod]
+        Lr = L_ant[:, self.rol, :]
+        self.y = interpolar(Lr, self.D, self.plazos)
+        f = self.C[:, :, mo].astype(float)
+        P0 = self.P
+        vivo = P0 - f > 1e-4 * P0
+        D1 = np.where(vivo, np.minimum(np.maximum(self.D - 1 / 12, 0.0) * P0 / np.maximum(P0 - f, 1e-12), self.K), 0.0)
+        rd = (interpolar(Lr, D1, self.plazos) - self.y) * 100
+        dz = (dy_s + rd) * 1e-4
+        self.P = np.where(vivo, np.maximum(P0 * ((1 + self.y / 100) ** (1 / 12) - self.D * dz + 0.5 * self.Cx * dz ** 2) - f, 0.0), 0.0)
+        self.Cx = np.where(self.D > 1e-9, np.minimum(self.Cx * (D1 / np.maximum(self.D, 1e-9)) ** 2, D1 * (D1 + 1)), 0.0)
+        self.D = np.where(self.P > 1e-9, D1, 0.0)
+        self.nod = nodo(self.D, self.cortes)
+        self.u = np.where(self.es_uf, uf[:, None], 1.0)
+        return f * self.u, self.Ca[:, :, mo] * self.u
+
+    def diciembre(self, L, uf, rng, *tenencias, demanda=None):
+        """Cierre del anio: baja la escalera un peldanio (tambien las tenencias (..., S)), emite y revaloriza exacto.
+        Monto real por tipo y tramo E = E0 (1 + g)^t exp(d), d = b d + e, con e el vector de residuos del AR(1) de un
+        anio sorteado por trayectoria; madurez y cronograma del anio de la muestra sorteado, a prorrata dentro de cada tipo y tramo. Devuelve tenencias corridas, emision (n, S) en nominal y la emision en
+        CLP por categoria (n, 2). Con theta (escenario de calce), el monto por tipo es el que deja el stock en
+        demanda / theta: E = max(demanda / theta - valor del stock que sigue vivo, 0) / UF, con demanda (n, 2) en CLP,
+        repartido por tramo segun E0."""
+        n = self.N.shape[0]
+        vivo = self.mv() * (np.arange(self.N.shape[1]) % self.K != 0)
+        vivo = np.stack([(vivo * (self.cat == c)).sum(1) for c in range(2)], 1)
+        out = envejecer(self.C, self.K, self.N, *tenencias)
+        self.C, self.N, ten = out[0], out[1], out[2:]
+        self.Ca = envejecer(self.Ca, self.K)[0]
+        self.t += 1
+        self.dv = self.b[None] * self.dv + self.res[rng.integers(0, len(self.res), n)]
+        self.E = self.E0[None] * (1 + self.g) ** self.t * np.exp(self.dv)
+        if self.theta is not None:
+            self.E = (np.maximum(demanda / self.theta[None] - vivo, 0.0) / uf[:, None])[..., None] * (self.E0 / self.E0.sum(1, keepdims=True))[None]
+        s = rng.integers(0, len(self.ns), n)
+        nuevo = self.ns[s] * self.E[:, self.cat, self.tr] * np.where(self.es_uf, 1.0, uf[:, None])
+        self.Ca = emitir(self.N, self.Ca, nuevo, self.pa[s])[1]
+        self.N, self.C = emitir(self.N, self.C, nuevo, self.ps[s])
+        self.P, self.D, self.y, self.Cx = revalorizar(self.C, L, self.plazos, self.K, -1, self.D)
+        self.u = np.where(self.es_uf, uf[:, None], 1.0)
+        self.nod = nodo(self.D, self.cortes)
+        emis = nuevo * np.where(self.es_uf, uf[:, None], 1.0)
+        return ten, nuevo, np.stack([(emis * (self.cat == c)).sum(1) for c in range(2)], 1)

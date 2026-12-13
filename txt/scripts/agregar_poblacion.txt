@@ -1,0 +1,21 @@
+# Script propio (Claude): agrega la poblacion por afiliado (columnas exactas: edad, aum, fondo, estado, sueldo, sexo,
+# tipo_pension, id, anio_nacimiento, mes_nacimiento) y reemplaza la hoja 'poblacion' de data/insumos_usuario.xlsx.
+# La agregacion es exacta para el modelo: personas cuenta cada id una vez (en su primera fila), aum suma todas las
+# filas y sueldo suma el sueldo de la primera fila de cada id.
+# Uso: python scripts/agregar_poblacion.py <proyecto> <poblacion.parquet | poblacion.csv>
+# Librerias externas: pandas, pyarrow, openpyxl.
+import sys
+import pandas as pd
+
+R, RUTA = sys.argv[1], sys.argv[2]
+CLAVE = ['anio_nacimiento', 'mes_nacimiento', 'edad', 'sexo', 'estado', 'tipo_pension', 'fondo']
+pob = pd.read_parquet(RUTA) if RUTA.endswith('.parquet') else pd.read_csv(RUTA)
+agr = (pob.assign(primera=lambda df_: ~df_['id'].duplicated(),
+                  tipo_pension=lambda df_: df_['tipo_pension'].astype(object).fillna('ninguna'),
+                  sueldo_1=lambda df_: df_['sueldo'].where(df_['primera'], 0.0))
+       .groupby(CLAVE, observed=True, dropna=False)
+       .agg(personas=('primera', 'sum'), aum=('aum', 'sum'), sueldo=('sueldo_1', 'sum'))
+       .reset_index())
+with pd.ExcelWriter(f'{R}/data/insumos_usuario.xlsx', engine='openpyxl', mode='a', if_sheet_exists='replace') as xw:
+    agr.to_excel(xw, sheet_name='poblacion', index=False)
+print(f"{len(pob):,} filas -> {len(agr):,} celdas; {agr['personas'].sum():,.0f} afiliados; AUM {agr['aum'].sum():,.0f}")

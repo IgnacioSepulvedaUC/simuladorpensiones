@@ -1,0 +1,156 @@
+"""Transformaciones de las tablas del usuario (columnas exactas, en minuscula) a los insumos del modelo.
+
+Modulo propio (Claude). Librerias externas: numpy, pandas.
+
+La poblacion entra agregada (hoja poblacion de insumos_usuario.xlsx; ver scripts/construir_insumos_excel.py).
+Convenciones de los insumos: montos en US$ Mill. (activos, swap, ndf, flujos, pensiones, aum_bucket), que a_clp pasa a
+CLP con el dolar de fin de mes de su fecha; emisiones y stock en nominal de cada bono (UF o pesos); poblacion en CLP.
+Internamente el modelo trabaja en CLP. Curvas: plazo en anios y tasa en % anual compuesta. Desarrollo de tabla: pcje_cupon y pcje_vencimiento en % del nominal original. pcje de
+cambio_fondo en % del AUM de origen. La RFG y la RFC vienen por nemotecnico (escalera en bonos.py); las demas clases,
+agregadas por fondo. sexo 'H'/'M'; estado 'activo', 'inactivo', 'jubilado'; tipo_pension
+'programado'/'vitalicia'.
+"""
+import numpy as np
+import pandas as pd
+
+from normativa import CATEGORIAS, FONDOS, RFE
+
+EDAD_MAX = 110
+SEXOS = ['H', 'M']
+
+
+def a_clp(df, cols, fxm):
+    """Columnas en US$ Mill. a CLP con el dolar de fin de mes de la fecha de cada fila."""
+    usd = fxm['USD'].reindex(pd.to_datetime(df['fecha']) + pd.offsets.MonthEnd(0)).to_numpy()
+    return df.assign(**{c: df[c] * 1e6 * usd for c in cols})
+
+
+def fx_mensual(fx):
+    """Tipo de cambio de fin de mes (CLP por unidad), ancho por moneda, con CLP = 1."""
+    return (fx.assign(fecha=lambda df_: pd.to_datetime(df_['fecha']))
+            .pivot_table(index='fecha', columns='moneda', values='tc', aggfunc='last')
+            .resample('ME').last()
+            .assign(CLP=1.0))
+
+
+def niveles_curvas(cur, curvas, nodos):
+    """Tasa (%) de cada curva en los nodos DV01 a fin de mes, interpolando linealmente en el plazo.
+    Columnas '<id_curva>|<nodo>' en el orden de curvas y nodos."""
+    ancho = (cur.assign(fecha=lambda df_: pd.to_datetime(df_['fecha']))
+             .pivot_table(index='fecha', columns=['id_curva', 'plazo'], values='tasa', aggfunc='last')
+             .resample('ME').last())
+    return pd.DataFrame({f'{c}|{k:g}': [np.interp(k, ancho[c].columns.to_numpy(float), fila) for fila in ancho[c].to_numpy()]
+                         for c in curvas for k in nodos}, index=ancho.index)
+
+
+def factores(ind, niveles, fxm):
+    """Factores mensuales: RVN e IIF (retorno de valor_pesos, CLP), RVEDEV, RVEEME, RFEIG, RFEHY, RFEEME y AA
+    (retorno de valor, US$), variacion en pb de cada curva en cada nodo, y las variaciones del dolar (fx) y de la UF."""
+    ind = ind.assign(fecha=lambda df_: pd.to_datetime(df_['fecha']))
+    loc = (ind.query('categoria in ["RVN", "IIF"]')
+           .pivot_table(index='fecha', columns='categoria', values='valor_pesos', aggfunc='mean')
+           .resample('ME').last().pct_change())
+    ext = (ind.query('categoria in ["RVEDEV", "RVEEME", "RFEIG", "RFEHY", "RFEEME", "AA"]')
+           .pivot_table(index='fecha', columns='categoria', values='valor', aggfunc='mean')
+           .resample('ME').last().pct_change())
+    mon = fxm[['USD', 'UF']].pct_change().rename(columns={'USD': 'fx', 'UF': 'uf'})
+    return pd.concat([loc[['RVN', 'IIF']], ext[['RVEDEV', 'RVEEME', 'RFEIG', 'RFEHY', 'RFEEME', 'AA']], niveles.diff().mul(100), mon],
+                     axis=1).dropna()
+
+
+def retornos_mf(fl):
+    """Retorno mensual de cada multifondo neto de flujos: (P_t - P_t-1 - F_t) / P_t-1."""
+    return (fl.assign(fecha=lambda df_: pd.to_datetime(df_['fecha']))
+            .sort_values(['fondo', 'fecha'])
+            .assign(p_ant=lambda df_: df_.groupby('fondo')['patrimonio'].shift(),
+                    r=lambda df_: (df_['patrimonio'] - df_['p_ant'] - df_['flujo']) / df_['p_ant'])
+            .pivot(index='fecha', columns='fondo', values='r')[FONDOS])
+
+
+def composicion_mf(act):
+    """Pesos por categoria de cada multifondo (5, K) desde activos por fondo."""
+    return (act.pivot_table(index='fondo', columns='categoria', values='aum', aggfunc='sum')
+            .reindex(index=FONDOS, columns=CATEGORIAS).fillna(0.0)
+            .pipe(lambda df_: df_.div(df_.sum(axis=1), axis=0)))
+
+
+def cfi_t0(act, nemo, mapa, roles, cortes):
+    """Posicion fuera de la escalera (CFI): valor por multifondo (5,) en US$ Mill. de activos, su duracion, el indice
+    de su rol de curva en roles, el nodo DV01 de su duracion y si la curva es UF (reajuste)."""
+    c = act.query('nemotecnico == @nemo')
+    D = float(np.average(c['duracion'], weights=c['aum']))
+    m = mapa.set_index('id_curva').loc[c['id_curva'].iloc[0]]
+    return (c.set_index('fondo')['aum'].reindex(FONDOS).fillna(0.0).to_numpy(), D, roles.index(m['rol']),
+            int(np.searchsorted(np.asarray(cortes), D, side='right')), m['moneda'] == 'UF')
+
+
+def duracion_rfe(act, ind, t0):
+    """Duracion fisica (activos, ponderada por aum) y del indice (indices al t0) de cada categoria RFE (3,)."""
+    fis = (act.query('categoria in @RFE').assign(dm=lambda df_: df_['aum'] * df_['duracion'])
+           .groupby('categoria')[['dm', 'aum']].sum().pipe(lambda df_: df_['dm'] / df_['aum']).loc[RFE].to_numpy())
+    idx = (ind.assign(fecha=lambda df_: pd.to_datetime(df_['fecha'])).query('categoria in @RFE and fecha == @t0')
+           .groupby('categoria')['duracion'].mean().loc[RFE].to_numpy())
+    return fis, idx
+
+
+def derivados_t0(swap, ndf, cortes, fxm):
+    """Libros de derivados (fecha, moneda, nominales, dv01, tc, mtm, sentido) en US$ Mill.
+    swap: nominales en millones de la moneda del contrato, tc = US$ por unidad de esa moneda, mtm en US$ Mill. y
+    sentido = -1: P&L (US$ Mill.) = sentido x dv01 x nominales x dy(pb) x tc. DV01 del libro (+ recibe fija):
+    dv01_usdm = -sentido x dv01 x nominales x tc (US$ Mill./pb), dv01_clp en CLP/pb y dv01_mon en la moneda por pb.
+    Cada contrato va al nodo DV01 de su duracion |dv01| x 1e4 (cortes de nodos_dv01).
+    ndf: nominales y mtm en US$ Mill.; P&L = sentido x r_tc x nominales x tc; cobertura (+ venta de US$)
+    cob_mon = -sentido x nominales en US$ y cob_clp en CLP."""
+    usd = lambda df_: fxm['USD'].reindex(pd.to_datetime(df_['fecha']) + pd.offsets.MonthEnd(0)).to_numpy()
+    sw = swap.assign(usd=usd,
+                     dv01_usdm=lambda df_: -df_['sentido'] * df_['dv01'] * df_['nominales'] * df_['tc'],
+                     dv01_clp=lambda df_: df_['dv01_usdm'] * 1e6 * df_['usd'],
+                     dv01_mon=lambda df_: df_['dv01_clp'] / np.where(df_['moneda'] == 'USD', df_['usd'], 1.0),
+                     nominal_clp=lambda df_: df_['nominales'] * 1e6 * np.where(df_['moneda'] == 'USD', df_['usd'], 1.0),
+                     mtm_clp=lambda df_: df_['mtm'] * 1e6 * df_['usd'],
+                     nodo=lambda df_: np.searchsorted(np.asarray(cortes), np.abs(df_['dv01']) * 1e4, side='right'))
+    nd = ndf.assign(usd=usd, cob_mon=lambda df_: -df_['sentido'] * df_['nominales'] * 1e6,
+                    cob_clp=lambda df_: df_['cob_mon'] * df_['usd'], mtm_clp=lambda df_: df_['mtm'] * 1e6 * df_['usd'])
+    return sw, nd
+
+
+def estado_inicial(pob, cohortes, uf0):
+    """Estado demografico y de saldos por cohorte (anio de nacimiento) y sexo desde la poblacion agregada
+    (hoja poblacion: anio_nacimiento, mes_nacimiento, edad, sexo, estado, tipo_pension, fondo, personas, aum, sueldo).
+
+    Devuelve n_nj (no pensionados) y n_rp (pensionados RP) por cohorte y sexo, B_nj y B_rp (C, 2, 5) en CLP por
+    multifondo, p_mes (C, 2, 12) distribucion del mes de nacimiento de los no pensionados, y perfiles por edad
+    dens_x (densidad de cotizacion) y sal_x (remuneracion media de los cotizantes, UF)."""
+    C = len(cohortes)
+    c = pob['anio_nacimiento'].to_numpy() - cohortes[0]
+    s = (pob['sexo'] == 'M').to_numpy().astype(int)
+    jub = (pob['estado'] == 'jubilado').to_numpy()
+    cot = (pob['estado'] == 'activo').to_numpy()
+    rp = (pob['tipo_pension'] == 'programado').to_numpy()
+    f = pob['fondo'].map({x: i for i, x in enumerate(FONDOS)}).astype(int).to_numpy()
+    k, aum, sue = pob['personas'].to_numpy().astype(float), pob['aum'].to_numpy(), pob['sueldo'].to_numpy()
+    edad = np.clip(pob['edad'].to_numpy(), 0, EDAD_MAX)
+    mes = pob['mes_nacimiento'].to_numpy() - 1
+    n_nj, n_rp, p_mes = np.zeros((C, 2)), np.zeros((C, 2)), np.zeros((C, 2, 12))
+    np.add.at(n_nj, (c[~jub], s[~jub]), k[~jub])
+    np.add.at(p_mes, (c[~jub], s[~jub], mes[~jub]), k[~jub])
+    np.add.at(n_rp, (c[rp], s[rp]), k[rp])
+    p_mes = np.where(p_mes.sum(-1, keepdims=True) > 0, p_mes / np.maximum(p_mes.sum(-1, keepdims=True), 1), 1 / 12)
+    B_nj, B_rp = np.zeros((C, 2, 5)), np.zeros((C, 2, 5))
+    np.add.at(B_nj, (c[~jub], s[~jub], f[~jub]), aum[~jub])
+    np.add.at(B_rp, (c[jub], s[jub], f[jub]), aum[jub])
+    n_x, c_x, w_x = np.zeros((EDAD_MAX + 1, 2)), np.zeros((EDAD_MAX + 1, 2)), np.zeros((EDAD_MAX + 1, 2))
+    np.add.at(n_x, (edad[~jub], s[~jub]), k[~jub])
+    np.add.at(c_x, (edad[cot], s[cot]), k[cot])
+    np.add.at(w_x, (edad[cot], s[cot]), sue[cot])
+    suav = lambda a_: pd.DataFrame(a_).rolling(3, center=True, min_periods=1).mean()
+    dens_x = (suav(c_x) / suav(n_x).where(suav(n_x) > 0)).fillna(0.0).to_numpy()
+    sal_x = (suav(w_x) / suav(c_x).where(suav(c_x) > 0)).ffill().bfill().to_numpy() / uf0
+    return dict(cohortes=cohortes, n_nj=n_nj, n_rp=n_rp, B_nj=B_nj, B_rp=B_rp, p_mes=p_mes,
+                dens_x=dens_x, sal_x=sal_x)
+
+
+def etiqueta_t0(cohortes):
+    """FFGG (1-10) por edad al 31-12-2026 = 2026 - anio de nacimiento: E1 < 35, E2 35-39, ..., E10 >= 75."""
+    e = 2026 - np.asarray(cohortes)
+    return np.where(e < 35, 1, np.where(e >= 75, 10, 2 + (e - 35) // 5))

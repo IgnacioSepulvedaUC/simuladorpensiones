@@ -1,0 +1,158 @@
+"""Simulacion demografica por cohorte de nacimiento y sexo: mortalidad con mejoramiento y shock agregado, pension
+legal en el mes de cumpleanios y pension tardia, ingresos de afiliados, cotizaciones, lagunas, CRP y pagos RP.
+
+Modulo propio (Claude). Librerias externas: numpy, pandas.
+
+Estado (por trayectoria n, cohorte c, sexo s): no pensionados n_nj, pensionados RP n_rp, CRP acumulada y en pago.
+Cada paso mensual devuelve fracciones (muertes, pensiones) que el motor aplica a los saldos de cada regimen, y
+los flujos de caja por cohorte (aportes, CRP pagada), que son identicos en ambos regimenes.
+"""
+import numpy as np
+import pandas as pd
+
+EDAD_MAX = 110
+
+
+def qx_proyectada(mort, tabla, anios):
+    """q_{x,Y} = q_{x,2020} prod_{y=2021}^{Y} (1 - AA_{x,y}); AA constante desde el ultimo anio de la tabla."""
+    t = mort.query('tabla == @tabla')
+    q0 = t.groupby('edad')['qx'].first().reindex(range(EDAD_MAX + 1)).bfill().to_numpy()
+    aa = t.pivot(index='edad', columns='anio', values='aa').reindex(range(EDAD_MAX + 1)).bfill()
+    ult = aa.columns.max()
+    fac = np.ones(EDAD_MAX + 1)
+    out = {}
+    for y in range(2021, max(anios) + 1):
+        fac = fac * (1 - aa[min(y, ult)].to_numpy())
+        if y in anios:
+            out[y] = np.clip(q0 * fac, 0, 1)
+    return np.stack([out[y] for y in anios])
+
+
+def renta_anticipada(q, i):
+    """Factor de renta mensual anticipada por edad: a_x = sum_k v^k kp_x - 11/24."""
+    v = 1 / (1 + i)
+    a = np.zeros(EDAD_MAX + 1)
+    for x in range(EDAD_MAX + 1):
+        p = np.cumprod(np.r_[1.0, 1 - q[x:EDAD_MAX]])
+        a[x] = np.sum(p * v ** np.arange(len(p))) - 11 / 24
+    return a
+
+
+def tablas(mort, anios, i_rp):
+    """Mortalidad de no pensionados (CB-H / B-M) y pensionados (CB-H / RV-M) por anio, edad y sexo, y factor de
+    renta RP por edad y sexo con la tabla del primer anio."""
+    qH, qMb, qMr = (qx_proyectada(mort, tb, anios) for tb in ['CB-H-2020', 'B-M-2020', 'RV-M-2020'])
+    q_rp = np.stack([qH, qMr], -1)
+    a_rp = np.stack([renta_anticipada(q_rp[0, :, s], i_rp) for s in range(2)], -1)
+    return dict(q_nj=np.stack([qH, qMb], -1), q_rp=q_rp, a_rp=a_rp, anio_min=anios[0], anio_max=anios[-1])
+
+
+def indice_ingresos(wpp, anios, edades, p_edad):
+    """I_Y = sum_a p(a) B_{Y-a} + M_Y: nacimientos rezagados ponderados por la edad de ingreso y migracion neta."""
+    B = wpp.set_index('anio')['nacimientos']
+    M = wpp.set_index('anio')['migracion_neta']
+    return pd.Series({y: float(sum(p * B[y - a] for a, p in zip(edades, p_edad)) + M[y]) for y in anios})
+
+
+def ingresos(wpp, fechas, cohortes, par):
+    """Media mensual de nuevos afiliados mu_m = I x I_Y / I_2026 / 12 y su perfil por cohorte y sexo (T+1, C, 2)."""
+    edades = np.arange(15, 56)
+    p = np.exp(-0.5 * ((edades - par['edad_ingreso_media']) / par['edad_ingreso_sd']) ** 2)
+    p = p / p.sum()
+    I = indice_ingresos(wpp, sorted(set(fechas.year)), edades, p)
+    perfil = np.zeros((len(fechas), len(cohortes), 2))
+    for m, f in enumerate(fechas):
+        for a, pa in zip(edades, p):
+            perfil[m, f.year - a - cohortes[0]] += pa * np.array([1 - par['mujeres_ingresos'], par['mujeres_ingresos']])
+    return par['ingresos_anual'] * (I / I[2026]).reindex(fechas.year).to_numpy() / 12, perfil
+
+
+def fraccion_pension(Y, mes, cohortes, p_mes, L, h_tard):
+    """Fraccion de no pensionados que se pensiona en el mes: p_{c,s,mes} / sum_{k>=mes} p_{c,s,k} a la edad legal y
+    1 - (1 - h)^(1/12) sobre ella."""
+    x = (Y - cohortes)[:, None]
+    resto = p_mes[:, :, mes - 1:].sum(-1)
+    haz = np.divide(p_mes[:, :, mes - 1], resto, out=np.zeros(resto.shape), where=resto > 0)
+    return np.where(x == L[None], haz, 0.0) + np.where(x > L[None], 1 - (1 - h_tard) ** (1 / 12), 0.0)
+
+
+def calibrar_pagos(est, pago_obs, prima_obs, a_rp, fechas, cohortes, par):
+    """lambda = pago RP observado / sum B_RP / (12 a_x);  pi_RV = prima RV observada / saldo mensual que se pensiona
+    en los 12 meses siguientes (sin retornos ni aportes)."""
+    ed0 = np.clip(fechas[0].year - cohortes, 0, EDAD_MAX)
+    lam = pago_obs / (est['B_rp'].sum(-1) / (12 * a_rp[ed0])).sum()
+    L = np.array([par['edad_legal_h'], par['edad_legal_m']])
+    Bn, ret = est['B_nj'].sum(-1).copy(), 0.0
+    for m in range(1, 13):
+        fj = fraccion_pension(fechas[m].year, fechas[m].month, cohortes, est['p_mes'], L, par['tasa_jubilacion_tardia'])
+        ret += (Bn * fj).sum()
+        Bn -= Bn * fj
+    return lam, float(np.clip(prima_obs / (ret / 12), 0, 1))
+
+
+class Poblacion:
+    """Estado demografico y de la CRP. paso() avanza un mes y devuelve fracciones y flujos por cohorte."""
+
+    def __init__(self, est, demo, par, n):
+        rep = lambda x: np.repeat(np.asarray(x, float)[None], n, 0)
+        self.est, self.demo, self.par, self.n = est, demo, par, n
+        self.coh = est['cohortes']
+        self.n_nj, self.n_rp = rep(est['n_nj']), rep(est['n_rp'])
+        self.crp_acum, self.crp_pago = np.zeros_like(self.n_nj), np.zeros_like(self.n_nj)
+        self.shock = np.zeros(n)
+        self.L = np.array([par['edad_legal_h'], par['edad_legal_m']])
+        self.a240 = (1 - (1 + par['rho_crp']) ** -20) / (1 - 1 / (1 + par['rho_crp']))
+
+    def edad(self, Y):
+        return np.clip(Y - self.coh, 0, EDAD_MAX)
+
+    def paso(self, m, Y, mes, uf_r, uf, rng):
+        p, d = self.par, self.demo
+        edad = self.edad(Y)
+        reaj = ((1 + uf_r) * (1 + p['rho_crp']) ** (1 / 12))[:, None, None]
+        self.crp_acum *= reaj
+        self.crp_pago *= reaj
+        # muertes
+        if mes == 1:
+            self.shock = self.shock + p['sigma_mort'] * rng.standard_normal(self.n)
+        ia = min(Y, d['anio_max']) - d['anio_min']
+        ex = np.exp(self.shock)[:, None, None]
+        pm_nj = 1 - (1 - np.clip(d['q_nj'][ia][edad][None] * ex, 0, 1)) ** (1 / 12)
+        pm_rp = 1 - (1 - np.clip(d['q_rp'][ia][edad][None] * ex, 0, 1)) ** (1 / 12)
+        d_nj = rng.binomial(np.round(self.n_nj).astype(np.int64), pm_nj).astype(float)
+        d_rp = rng.binomial(np.round(self.n_rp).astype(np.int64), pm_rp).astype(float)
+        f_nj = np.divide(d_nj, self.n_nj, out=np.zeros_like(self.n_nj), where=self.n_nj > 0)
+        f_rp = np.divide(d_rp, self.n_rp, out=np.zeros_like(self.n_rp), where=self.n_rp > 0)
+        self.n_nj -= d_nj
+        self.n_rp -= d_rp * (1 - p['sobrevivencia_rp'])
+        # pension
+        f_j = fraccion_pension(Y, mes, self.coh, self.est['p_mes'], self.L, p['tasa_jubilacion_tardia'])
+        n_j = self.n_nj * f_j[None]
+        self.n_rp += n_j * (1 - p['pi_rv_casos'])
+        self.n_nj -= n_j
+        cj = self.crp_acum * f_j[None]
+        self.crp_acum -= cj
+        self.crp_pago += cj
+        # ingresos
+        th, mu = p['theta_ingresos'], d['ingresos_mes'][m]
+        nin = rng.negative_binomial(th, th / (th + mu), self.n).astype(float)
+        self.n_nj += nin[:, None, None] * d['perfil'][m][None]
+        # cotizaciones, lagunas y CRP
+        dens = self.est['dens_x'][edad]
+        sal = self.est['sal_x'][edad][None] * uf[:, None, None] * (1 + p['g_salario']) ** (m / 12)
+        cotn = self.n_nj * dens[None]
+        masa = cotn * sal
+        sin = self.n_nj * (1 - dens[None]) * ((Y - self.coh)[:, None] < self.L[None])[None]
+        lag = d['lagunas_uf'] * uf[:, None, None] * sin / np.maximum(sin.sum((1, 2), keepdims=True), 1)
+        aporte = masa * (p['tasa_cotizacion_base'] + d['cot'][m, 0]) * d['factor_aportes'] + lag
+        self.crp_acum += masa * d['cot'][m, 1]
+        crp_o = self.crp_pago / (12 * self.a240)
+        self.crp_pago -= crp_o
+        return dict(f_nj=f_nj, f_rp=f_rp, f_j=f_j, aporte=aporte, crp_o=crp_o, edad=edad,
+                    ingresos=nin, muertes=(d_nj + d_rp).sum((1, 2)), jubilados=n_j.sum((1, 2)), cotizantes=cotn.sum((1, 2)))
+
+    def pago_rp(self, B_rp, edad):
+        """Pago RP mensual lambda B / (12 a_x); B_rp con ejes (n, C, 2, ...)."""
+        a = self.demo['a_rp'][edad][None]
+        a = a.reshape(a.shape + (1,) * (B_rp.ndim - 3))
+        return self.demo['lam'] * B_rp / (12 * a)
